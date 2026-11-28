@@ -58,8 +58,7 @@ func (s *Store) UpdateCheck(ctx context.Context, c Check) error {
 		return err
 	}
 	tag, err := s.pool.Exec(ctx, `
-		UPDATE checks SET name = $3, enabled = $4, interval_seconds = $5, timeout_ms = $6, config = $7, regions = $8,
-			revision = revision + 1, updated_at = now()
+		UPDATE checks SET name = $3, enabled = $4, interval_seconds = $5, timeout_ms = $6, config = $7, regions = $8, updated_at = now()
 		WHERE id = $1 AND org_id = $2`,
 		c.ID, c.OrgID, c.Name, c.Enabled, c.IntervalSeconds, c.TimeoutMS, cfg, nonNil(c.Regions))
 	if err == nil && tag.RowsAffected() == 0 {
@@ -71,7 +70,7 @@ func (s *Store) UpdateCheck(ctx context.Context, c Check) error {
 // SetCheckEnabled pauses or resumes a check.
 func (s *Store) SetCheckEnabled(ctx context.Context, orgID, id int64, enabled bool) error {
 	tag, err := s.pool.Exec(ctx,
-		`UPDATE checks SET enabled = $3, revision = revision + 1, updated_at = now() WHERE id = $1 AND org_id = $2`, id, orgID, enabled)
+		`UPDATE checks SET enabled = $3, updated_at = now() WHERE id = $1 AND org_id = $2`, id, orgID, enabled)
 	if err == nil && tag.RowsAffected() == 0 {
 		return ErrNotFound
 	}
@@ -106,7 +105,8 @@ const assignedFilter = `c.enabled AND ($1::bigint IS NULL OR c.org_id = $1)
 // to onSnapshot; if that returns false nothing else is read. Otherwise it
 // streams assigned checks with id > afterID in id order to onCheck until
 // onCheck returns false, reading at most limit rows (limit <= 0: no limit).
-// Rows are scanned one at a time, so stopping early bounds memory.
+// Rows are fetched in small batches, so stopping early bounds both memory
+// and what is read from the database.
 func (s *Store) AssignmentPage(ctx context.Context, a Agent, afterID int64, limit int,
 	onSnapshot func(snapshot string) bool, onCheck func(Check) (more bool)) error {
 	return pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
@@ -120,28 +120,52 @@ func (s *Store) AssignmentPage(ctx context.Context, a Agent, afterID int64, limi
 		if !onSnapshot(snapshot) {
 			return nil
 		}
-		q := `SELECT ` + prefixed("c", checkCols) + ` FROM checks c WHERE ` + assignedFilter + ` AND c.id > $3 ORDER BY c.id`
-		args := []any{a.OrgID, a.Region, afterID}
-		if limit > 0 {
-			q += ` LIMIT $4`
-			args = append(args, limit)
-		}
-		rows, err := tx.Query(ctx, q, args...)
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			c, err := scanCheck(rows)
+		// Read in small keyset batches: closing a pgx result drains it, so
+		// one big query would still transfer every row after an early stop.
+		const batch = 25
+		read := 0
+		for {
+			n := batch
+			if limit > 0 {
+				n = min(batch, limit-read)
+			}
+			if n <= 0 {
+				return nil
+			}
+			checks, err := assignedBatch(ctx, tx, a, afterID, n)
 			if err != nil {
 				return err
 			}
-			if !onCheck(c) {
-				break
+			for _, c := range checks {
+				read++
+				afterID = c.ID
+				if !onCheck(c) {
+					return nil
+				}
+			}
+			if len(checks) < n {
+				return nil
 			}
 		}
-		return rows.Err()
 	})
+}
+
+func assignedBatch(ctx context.Context, tx pgx.Tx, a Agent, afterID int64, n int) ([]Check, error) {
+	rows, err := tx.Query(ctx, `SELECT `+prefixed("c", checkCols)+` FROM checks c WHERE `+assignedFilter+`
+		AND c.id > $3 ORDER BY c.id LIMIT $4`, a.OrgID, a.Region, afterID, n)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Check
+	for rows.Next() {
+		c, err := scanCheck(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
 }
 
 // prefixed qualifies a comma-separated column list with a table alias.

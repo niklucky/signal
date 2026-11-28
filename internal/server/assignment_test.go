@@ -17,6 +17,7 @@ import (
 	"github.com/niklucky/signal/internal/secret"
 	"github.com/niklucky/signal/internal/server"
 	"github.com/niklucky/signal/internal/store"
+	"github.com/niklucky/signal/internal/testdb"
 )
 
 func getChecks(t *testing.T, e *env, token, query string) (server.ChecksResponse, int) {
@@ -123,7 +124,8 @@ func TestRegionsAndPaging(t *testing.T) {
 	}
 	everywhere.Name = "renamed again" // second edit within the same instant
 	e.st.UpdateCheck(ctx, everywhere)
-	if p1c, _ := getChecks(t, e, eu, "?limit=4"); p1c.Snapshot == p1b.Snapshot {
+	p1c, _ := getChecks(t, e, eu, "?limit=4")
+	if p1c.Snapshot == p1b.Snapshot {
 		t.Fatal("snapshot did not change after a rapid second edit")
 	}
 
@@ -136,7 +138,8 @@ func TestRegionsAndPaging(t *testing.T) {
 	ts2 := httptest.NewServer(s2.Handler())
 	defer ts2.Close()
 	e2 := &env{st: e.st, srv: ts2}
-	if other, _ := getChecks(t, e2, eu, "?limit=4"); other.Snapshot == "" || other.Snapshot == p1b.Snapshot {
+	// Same database state as p1c, different key.
+	if other, _ := getChecks(t, e2, eu, "?limit=4"); other.Snapshot == "" || other.Snapshot == p1c.Snapshot {
 		t.Fatal("snapshot does not depend on the encryption key")
 	}
 
@@ -168,5 +171,65 @@ func TestRegionsAndPaging(t *testing.T) {
 	// Bad paging parameters are rejected.
 	if _, code := getChecks(t, e, eu, "?limit=0"); code != http.StatusBadRequest {
 		t.Fatalf("limit=0: got %d", code)
+	}
+}
+
+// TestAssignmentEdgeCases covers the revision trigger, batch boundaries in
+// paging, and blank secret rows.
+func TestAssignmentEdgeCases(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	gina, org := e.user(t, "gina@example.com")
+	tok := secret.NewToken(server.AgentTokenPrefix)
+	if _, err := e.st.CreateAgent(ctx, &org.ID, "a", "", secret.HashToken(tok)); err != nil {
+		t.Fatal(err)
+	}
+	var first store.Check
+	for i := range 30 { // more than one internal batch (25)
+		c, err := e.st.CreateCheck(ctx, store.Check{OrgID: org.ID, Name: "c" + strconv.Itoa(i), Type: check.TypeHTTP, Enabled: true,
+			IntervalSeconds: 60, TimeoutMS: 5000, Config: check.HTTPConfig{Method: "GET", URL: "https://example.com"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			first = c
+		}
+	}
+	all, _ := getChecks(t, e, tok, "?limit=500")
+	if len(all.Checks) != 30 || all.NextCursor != 0 {
+		t.Fatalf("limit=500: %d checks, cursor %d", len(all.Checks), all.NextCursor)
+	}
+	p1, _ := getChecks(t, e, tok, "?limit=27")
+	p2, _ := getChecks(t, e, tok, "?limit=27&cursor="+strconv.FormatInt(p1.NextCursor, 10)+"&snapshot="+p1.Snapshot)
+	if len(p1.Checks) != 27 || len(p2.Checks) != 3 || p2.NextCursor != 0 {
+		t.Fatalf("pages across batches: %d + %d (cursor %d)", len(p1.Checks), len(p2.Checks), p2.NextCursor)
+	}
+
+	// Any writer bumps the revision, even raw SQL that doesn't know about it.
+	testdb.Exec(t, `UPDATE checks SET config = jsonb_set(config, '{url}', '"https://changed.example.com"') WHERE id = $1`, first.ID)
+	if after, _ := getChecks(t, e, tok, "?limit=500"); after.Snapshot == all.Snapshot {
+		t.Fatal("snapshot unchanged after an update that did not bump revision itself")
+	}
+
+	// Blank secret rows each consume one saved value; extra rows need a value.
+	form := url.Values{"name": {"s"}, "method": {"GET"}, "url": {"https://example.com"}, "interval_seconds": {"60"},
+		"timeout_ms": {"5000"}, "enabled": {"1"},
+		"header_name": {"X-Key"}, "header_value": {"secret-value"}, "header_secret": {"1"}}
+	resp, _ := gina.PostForm(e.srv.URL+"/checks", form)
+	resp.Body.Close()
+	id := resp.Request.URL.Path[len("/checks/"):]
+	form["header_name"] = []string{"X-Key", "X-Key", "X-Key"}
+	form["header_value"] = []string{"", "", ""}
+	form["header_secret"] = []string{"1", "1", "1"}
+	resp, _ = gina.PostForm(e.srv.URL+"/checks/"+id, form)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("duplicated blank secret rows accepted: %d", resp.StatusCode)
+	}
+	form["header_name"], form["header_value"], form["header_secret"] = []string{"X-Key"}, []string{""}, []string{"1"}
+	resp, _ = gina.PostForm(e.srv.URL+"/checks/"+id, form)
+	resp.Body.Close()
+	if resp.Request.URL.Path != "/checks/"+id {
+		t.Fatalf("keeping a single saved secret failed: %s", resp.Request.URL.Path)
 	}
 }

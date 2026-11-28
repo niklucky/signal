@@ -195,12 +195,16 @@ func (s *Server) parseCheckForm(r *http.Request, existing *store.Check) (checkFo
 		problems = append(problems, "name is too long")
 	}
 
-	stored := map[string]string{} // lower(name) -> encrypted value
+	// lower(name) -> saved encrypted values, in order. Each blank secret
+	// row consumes one saved occurrence, so blank rows can keep existing
+	// secrets but never duplicate them.
+	stored := map[string][]string{}
 	if existing != nil {
 		f.ID = existing.ID
 		for _, h := range existing.Config.Headers {
 			if h.Secret {
-				stored[strings.ToLower(h.Name)] = h.Value
+				k := strings.ToLower(h.Name)
+				stored[k] = append(stored[k], h.Value)
 			}
 		}
 	}
@@ -228,11 +232,14 @@ func (s *Server) parseCheckForm(r *http.Request, existing *store.Check) (checkFo
 		}
 		if isSecret {
 			if value == "" {
-				enc, ok := stored[strings.ToLower(name)]
-				if !ok {
+				k := strings.ToLower(name)
+				ok := len(stored[k]) > 0
+				if ok {
+					h.Value = stored[k][0]
+					stored[k] = stored[k][1:]
+				} else {
 					problems = append(problems, "secret header "+name+" needs a value")
 				}
-				h.Value = enc
 				row.HasStored = ok
 			} else if enc, err := s.box.Encrypt(value); err != nil {
 				return f, store.Check{}, err

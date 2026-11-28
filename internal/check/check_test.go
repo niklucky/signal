@@ -302,8 +302,21 @@ func TestSaveOnlyLimits(t *testing.T) {
 		t.Fatal("expected save-time value limit")
 	}
 	// Unchanged assertions from the saved version are exempt.
-	if err := s.ValidateForSave(s.HTTP.Assertions); err != nil {
+	if err := s.ValidateForSave(s.HTTP); err != nil {
 		t.Fatalf("unchanged legacy assertion should not block saving: %v", err)
+	}
+	big := strings.Repeat("v", MaxHeaderValue+1)
+	h := spec("https://example.com")
+	h.HTTP.Headers = []Header{{Name: "X-Big", Value: big}}
+	if err := h.ValidateForSave(nil); err == nil {
+		t.Fatal("expected header value limit")
+	}
+	if err := h.ValidateForSave(h.HTTP); err != nil {
+		t.Fatalf("unchanged header should be exempt: %v", err)
+	}
+	h.HTTP.Headers[0].Secret = true // ciphertext: measured by the caller instead
+	if err := h.ValidateForSave(nil); err != nil {
+		t.Fatalf("secret header ciphertext must not be measured: %v", err)
 	}
 }
 

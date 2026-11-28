@@ -3,7 +3,8 @@
 <div class="page-head">
   <div>
     <h2><span class="badge {{.Data.Status}}">{{.Data.Status}}</span> {{$c.Name}}</h2>
-    <p class="muted mono small">{{$c.Config.Method}} {{$c.Config.URL}} · every {{$c.IntervalSeconds}}s · timeout {{$c.TimeoutMS}} ms</p>
+    <p class="muted mono small">{{$c.Config.Method}} {{$c.Config.URL}} · every {{$c.IntervalSeconds}}s · timeout {{$c.TimeoutMS}} ms ·
+      {{if $c.Regions}}from {{join $c.Regions ", "}}{{else}}from all agents{{end}}</p>
   </div>
   <div class="actions">
     <a href="/checks/{{$c.ID}}/edit" role="button" class="outline">Edit</a>

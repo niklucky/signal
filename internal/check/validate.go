@@ -24,6 +24,7 @@ const (
 	MaxSchemaSize      = 64 << 10
 	MaxAssertionValue  = 4 << 10
 	MaxAssertionPath   = 1 << 10
+	MaxHeaderValue     = 8 << 10
 )
 
 var allowedMethods = []string{
@@ -89,10 +90,12 @@ func (s *Spec) Validate() error {
 
 // ValidateForSave applies Validate plus limits that only apply when a check
 // is created or edited. Agents use Validate alone, so tightening these limits
-// later never stops already-saved checks from running. Assertions identical
-// to one in previous (the saved version) are exempt, so unrelated edits to a
-// check with older, larger assertions still save.
-func (s *Spec) ValidateForSave(previous []Assertion) error {
+// later never stops already-saved checks from running. Headers and
+// assertions identical to ones in previous (the saved version, may be nil)
+// are exempt, so unrelated edits to an older check still save. Secret header
+// values are not measured here: they are encrypted at this point, and the
+// caller checks the plaintext length before encrypting.
+func (s *Spec) ValidateForSave(previous *HTTPConfig) error {
 	err := s.Validate()
 	var p []string
 	var ve *ValidationError
@@ -101,9 +104,21 @@ func (s *Spec) ValidateForSave(previous []Assertion) error {
 	} else if err != nil {
 		return err
 	}
+	var prev HTTPConfig
+	if previous != nil {
+		prev = *previous
+	}
 	if s.HTTP != nil {
+		for _, h := range s.HTTP.Headers {
+			if h.Secret || slices.Contains(prev.Headers, h) {
+				continue
+			}
+			if len(h.Value) > MaxHeaderValue {
+				p = append(p, fmt.Sprintf("value of header %s exceeds %d bytes", h.Name, MaxHeaderValue))
+			}
+		}
 		for i, a := range s.HTTP.Assertions {
-			if slices.Contains(previous, a) {
+			if slices.Contains(prev.Assertions, a) {
 				continue
 			}
 			if a.Source != SourceJSONSchema && len(a.Value) > MaxAssertionValue {

@@ -37,9 +37,13 @@ func (s *Server) handleCreateAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := strings.TrimSpace(r.PostFormValue("name"))
-	region := strings.TrimSpace(r.PostFormValue("region"))
-	if name == "" || len(name) > 100 || len(region) > 50 {
-		s.setFlash(w, "Agent name is required (max 100 characters); region max 50.")
+	region, err := store.NormalizeRegion(r.PostFormValue("region"))
+	if name == "" || len(name) > 100 || err != nil {
+		msg := "Agent name is required (max 100 characters)."
+		if err != nil {
+			msg = "Invalid region: " + err.Error()
+		}
+		s.setFlash(w, msg)
 		http.Redirect(w, r, "/agents", http.StatusSeeOther)
 		return
 	}

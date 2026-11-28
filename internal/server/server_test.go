@@ -169,6 +169,7 @@ func TestEndToEnd(t *testing.T) {
 	// Saving the form with the secret left blank keeps the stored value.
 	form.Set("name", "API renamed")
 	form["header_value"] = []string{"", "visible"}
+	form["header_ref"] = []string{"0", "1"} // rows rendered from the saved check
 	resp, _ = alice.PostForm(e.srv.URL+"/checks/"+strconv.FormatInt(checkID, 10), form)
 	resp.Body.Close()
 	stored2, _ := e.st.GetCheck(ctx, aliceOrg.ID, checkID)

@@ -263,6 +263,11 @@ func agentCmd(ctx context.Context, args []string) error {
 		if *name == "" {
 			return errors.New("-name is required")
 		}
+		reg, err := store.NormalizeRegion(*region)
+		if err != nil {
+			return err
+		}
+		*region = reg
 		var orgID *int64
 		if *org > 0 {
 			orgID = org

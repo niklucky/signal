@@ -18,6 +18,7 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -159,45 +160,115 @@ func (a *Agent) newRequest(ctx context.Context, method, path string, body io.Rea
 
 type checksResponse struct {
 	PollIntervalSeconds int          `json:"poll_interval_seconds"`
+	Snapshot            string       `json:"snapshot"`
+	NextCursor          int64        `json:"next_cursor"`
 	Checks              []check.Spec `json:"checks"`
 }
 
+// Paging bounds for fetching assignments.
+const (
+	pageLimit = 200
+	maxPages  = 10_000
+)
+
+var errSnapshotChanged = errors.New("assignment changed while paging")
+
+// poll fetches the complete assignment and reconciles jobs with it. On any
+// failure the previous assignment keeps running (except on 401, see
+// fetchAssignment), so a transient outage does not stop monitoring.
 func (a *Agent) poll(ctx context.Context) error {
-	req, err := a.newRequest(ctx, http.MethodGet, "/api/agent/v1/checks", nil)
-	if err != nil {
-		return err
+	for range 3 {
+		err := a.fetchAssignment(ctx)
+		if !errors.Is(err, errSnapshotChanged) {
+			return err
+		}
 	}
-	if a.etag != "" {
+	return errors.New("assignment kept changing while paging; will retry on the next poll")
+}
+
+func (a *Agent) fetchAssignment(ctx context.Context) error {
+	var all []check.Spec
+	var snapshot, etag string
+	var cursor int64
+	for page := 0; ; page++ {
+		if page >= maxPages {
+			return errors.New("too many assignment pages")
+		}
+		cr, status, respETag, err := a.fetchPage(ctx, cursor, snapshot, page == 0)
+		if err != nil {
+			return err
+		}
+		switch status {
+		case http.StatusNotModified:
+			return nil // only possible on the first page
+		case http.StatusConflict:
+			return errSnapshotChanged
+		case http.StatusUnauthorized:
+			// The agent was deleted or its token revoked: stop running checks
+			// (and using their secret headers) instead of serving a stale set.
+			a.reconcile(ctx, nil)
+			a.etag = ""
+			return errors.New("server rejected the agent token (deleted agent or wrong SIGNAL_AGENT_TOKEN?); all checks stopped")
+		}
+		if page == 0 {
+			snapshot, etag = cr.Snapshot, respETag
+			if cr.PollIntervalSeconds > 0 {
+				a.pollEvery = time.Duration(min(max(cr.PollIntervalSeconds, 10), 300)) * time.Second
+			}
+		} else if cr.Snapshot != snapshot {
+			// A continuation must belong to the same snapshot. Anything else
+			// (e.g. a v1 server behind a load balancer mid-rollout returning
+			// its full list) would mix two assignments.
+			return errSnapshotChanged
+		}
+		all = append(all, cr.Checks...)
+		if cr.NextCursor == 0 {
+			break
+		}
+		if cr.NextCursor <= cursor || snapshot == "" {
+			return errors.New("server returned an invalid page cursor")
+		}
+		cursor = cr.NextCursor
+	}
+	a.reconcile(ctx, all)
+	a.etag = etag
+	return nil
+}
+
+// fetchPage requests one page. It returns the HTTP status for 304, 401 and
+// 409 (with no error), and an error for anything else unexpected.
+func (a *Agent) fetchPage(ctx context.Context, cursor int64, snapshot string, first bool) (checksResponse, int, string, error) {
+	var cr checksResponse
+	q := url.Values{"limit": {strconv.Itoa(pageLimit)}}
+	if cursor > 0 {
+		q.Set("cursor", strconv.FormatInt(cursor, 10))
+	}
+	if snapshot != "" {
+		q.Set("snapshot", snapshot)
+	}
+	req, err := a.newRequest(ctx, http.MethodGet, "/api/agent/v1/checks?"+q.Encode(), nil)
+	if err != nil {
+		return cr, 0, "", err
+	}
+	if first && a.etag != "" {
 		req.Header.Set("If-None-Match", a.etag)
 	}
 	resp, err := a.client.Do(req)
 	if err != nil {
-		return err
+		return cr, 0, "", err
 	}
 	defer resp.Body.Close()
 	switch resp.StatusCode {
-	case http.StatusNotModified:
-		return nil
 	case http.StatusOK:
-	case http.StatusUnauthorized:
-		// The agent was deleted or its token revoked: stop running checks
-		// (and using their secret headers) instead of serving a stale set.
-		a.reconcile(ctx, nil)
-		a.etag = ""
-		return errors.New("server rejected the agent token (deleted agent or wrong SIGNAL_AGENT_TOKEN?); all checks stopped")
+	case http.StatusNotModified, http.StatusConflict, http.StatusUnauthorized:
+		return cr, resp.StatusCode, "", nil
 	default:
-		return fmt.Errorf("server returned %s", resp.Status)
+		return cr, resp.StatusCode, "", fmt.Errorf("server returned %s", resp.Status)
 	}
-	var cr checksResponse
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 16<<20)).Decode(&cr); err != nil {
-		return fmt.Errorf("decoding checks: %w", err)
+		return cr, 0, "", fmt.Errorf("decoding checks: %w", err)
 	}
-	if cr.PollIntervalSeconds > 0 {
-		a.pollEvery = time.Duration(min(max(cr.PollIntervalSeconds, 10), 300)) * time.Second
-	}
-	a.reconcile(ctx, cr.Checks)
-	a.etag = resp.Header.Get("ETag")
-	return nil
+	return cr, http.StatusOK, resp.Header.Get("ETag"), nil
 }
 
 // reconcile starts, restarts and stops jobs to match the assigned specs.

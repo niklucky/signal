@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -26,13 +27,20 @@ const (
 	maxResultsBody      = 8 << 20
 	maxErrorLen         = 2000
 	maxAssertionResults = check.MaxAssertions + 1
-	assignmentWarnBytes = 8 << 20
+	// Page bounds for the paged checks protocol. Agents reject responses
+	// over 16 MiB; a single check is bounded well below that by validation.
+	maxPageChecks = 500
+	maxPageBytes  = 4 << 20
 )
 
 // ChecksResponse is the body of GET /api/agent/v1/checks.
 type ChecksResponse struct {
-	PollIntervalSeconds int          `json:"poll_interval_seconds"`
-	Checks              []check.Spec `json:"checks"`
+	PollIntervalSeconds int `json:"poll_interval_seconds"`
+	// Snapshot identifies the full assignment this page belongs to.
+	Snapshot string `json:"snapshot,omitempty"`
+	// NextCursor is the cursor for the next page; 0 on the last page.
+	NextCursor int64        `json:"next_cursor,omitempty"`
+	Checks     []check.Spec `json:"checks"`
 }
 
 // ResultsRequest is the body of POST /api/agent/v1/results.
@@ -91,6 +99,14 @@ func plausibleNumbers(r *check.Result) bool {
 	return true
 }
 
+// handleAgentChecks serves an agent's assigned checks.
+//
+// Paged protocol (agents send ?limit=): pages are ordered by check ID and
+// tied to a snapshot of the whole assignment. The agent passes the snapshot
+// and next_cursor back for following pages; if the assignment changed in
+// between, the server answers 409 and the agent restarts from the first
+// page. Agents only reconcile after receiving a complete snapshot. Without
+// ?limit= the full list is returned in one response (protocol v1).
 func (s *Server) handleAgentChecks(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	a := agentFrom(ctx)
@@ -98,38 +114,93 @@ func (s *Server) handleAgentChecks(w http.ResponseWriter, r *http.Request) {
 		s.serverError(w, r, err)
 		return
 	}
-	checks, err := s.store.ChecksForAgent(ctx, a)
+	q := r.URL.Query()
+	paged := q.Has("limit")
+	limit, cursor := 0, int64(0)
+	if paged {
+		var err1, err2 error
+		limit, err1 = strconv.Atoi(q.Get("limit"))
+		if c := q.Get("cursor"); c != "" {
+			cursor, err2 = strconv.ParseInt(c, 10, 64)
+		}
+		if err1 != nil || err2 != nil || limit < 1 || cursor < 0 {
+			http.Error(w, "invalid limit or cursor", http.StatusBadRequest)
+			return
+		}
+		limit = min(limit, maxPageChecks)
+	}
+
+	fetch := 0
+	if paged {
+		fetch = limit + 1 // one extra row tells us whether more remain
+	}
+	resp := ChecksResponse{PollIntervalSeconds: PollIntervalSeconds, Checks: []check.Spec{}}
+	var status int // non-zero: answer with this status and no body
+	var lastID int64
+	size, n, seen := 0, 0, 0 // bytes and checks included, rows read
+	err := s.store.AssignmentPage(ctx, a, cursor, fetch,
+		func(dbSnapshot string) bool {
+			// The key fingerprint is part of the snapshot: fixing a wrong
+			// SIGNAL_SECRET_KEY changes it, so agents refetch the checks
+			// that could not be decrypted before.
+			sum := sha256.Sum256([]byte(dbSnapshot + "|" + s.box.KeyID()))
+			resp.Snapshot = hex.EncodeToString(sum[:16])
+			etag := `"` + resp.Snapshot + `"`
+			w.Header().Set("ETag", etag)
+			w.Header().Set("Cache-Control", "no-store")
+			switch {
+			case cursor == 0 && r.Header.Get("If-None-Match") == etag:
+				status = http.StatusNotModified
+			case q.Get("snapshot") != "" && q.Get("snapshot") != resp.Snapshot:
+				status = http.StatusConflict
+			}
+			return status == 0
+		},
+		func(c store.Check) bool {
+			// Every row read counts toward the limit (including skipped
+			// ones), so the limit+1 probe row reliably signals "more".
+			if paged && seen == limit {
+				resp.NextCursor = lastID
+				return false
+			}
+			seen++
+			cfg, err := s.decryptHeaders(c.Config)
+			if err != nil {
+				slog.Error("skipping check with undecryptable secret", "check_id", c.ID, "err", err)
+				lastID = c.ID
+				return true
+			}
+			spec := check.Spec{ID: c.ID, Type: c.Type, IntervalSeconds: c.IntervalSeconds, TimeoutMS: c.TimeoutMS, HTTP: &cfg}
+			if paged {
+				b, _ := json.Marshal(spec)
+				// Check the budget before adding, so a page never exceeds
+				// it except for a single oversized check on its own.
+				if n > 0 && size+len(b) > maxPageBytes {
+					resp.NextCursor = lastID
+					return false
+				}
+				size += len(b)
+			}
+			resp.Checks = append(resp.Checks, spec)
+			lastID = c.ID
+			n++
+			return true
+		})
 	if err != nil {
 		s.serverError(w, r, err)
 		return
 	}
-	resp := ChecksResponse{PollIntervalSeconds: PollIntervalSeconds, Checks: make([]check.Spec, 0, len(checks))}
-	for _, c := range checks {
-		cfg, err := s.decryptHeaders(c.Config)
-		if err != nil {
-			slog.Error("skipping check with undecryptable secret", "check_id", c.ID, "err", err)
-			continue
-		}
-		resp.Checks = append(resp.Checks, check.Spec{
-			ID: c.ID, Type: c.Type, IntervalSeconds: c.IntervalSeconds, TimeoutMS: c.TimeoutMS, HTTP: &cfg,
-		})
+	switch status {
+	case http.StatusNotModified:
+		w.WriteHeader(status)
+		return
+	case http.StatusConflict:
+		http.Error(w, "assignment changed; restart from the first page", status)
+		return
 	}
 	body, err := json.Marshal(resp)
 	if err != nil {
 		s.serverError(w, r, err)
-		return
-	}
-	// Agents reject check lists over 16 MiB. Pagination is planned for M2;
-	// until then, warn well before the limit.
-	if len(body) > assignmentWarnBytes {
-		slog.Warn("agent check list is approaching the 16 MiB agent limit", "agent_id", a.ID, "bytes", len(body), "checks", len(resp.Checks))
-	}
-	sum := sha256.Sum256(body)
-	etag := `"` + hex.EncodeToString(sum[:16]) + `"`
-	w.Header().Set("ETag", etag)
-	w.Header().Set("Cache-Control", "no-store")
-	if r.Header.Get("If-None-Match") == etag {
-		w.WriteHeader(http.StatusNotModified)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")

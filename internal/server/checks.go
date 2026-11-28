@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"slices"
 	"sort"
@@ -66,6 +67,9 @@ type headerRow struct {
 	Name, Value string
 	Secret      bool
 	HasStored   bool // a secret value is stored and will be kept if left empty
+	// Ref identifies the saved header this row came from (its index in the
+	// saved check), so a blank secret row keeps exactly that row's value.
+	Ref string
 }
 
 type checkForm struct {
@@ -80,11 +84,21 @@ type checkForm struct {
 	Body            string
 	Headers         []headerRow
 	Assertions      []check.Assertion
+	Regions         []string
 	Errors          []string
+}
+
+// regionOption is a checkbox on the check form.
+type regionOption struct {
+	Name     string
+	Selected bool
+	// Unavailable marks a selected region that no agent serves anymore.
+	Unavailable bool
 }
 
 type formPage struct {
 	Form           checkForm
+	RegionOptions  []regionOption
 	Methods        []string
 	SourceOpsJSON  string
 	MinInterval    int
@@ -109,11 +123,30 @@ func (s *Server) renderForm(w http.ResponseWriter, r *http.Request, status int, 
 		title = "Edit " + f.Name
 	}
 	w.Header().Set("Cache-Control", "no-store")
+	available, err := s.store.ListRegions(r.Context(), sessionFrom(r.Context()).Org.ID)
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
 	s.render(w, r, status, "check_form", title, "checks", formPage{
-		Form: f, Methods: check.Methods(), SourceOpsJSON: sourceOpsJSON,
+		Form: f, RegionOptions: regionOptions(available, f.Regions),
+		Methods: check.Methods(), SourceOpsJSON: sourceOpsJSON,
 		MinInterval: check.MinIntervalSeconds, MinTimeout: check.MinTimeoutMS, MaxTimeout: check.MaxTimeoutMS,
 		EmptyAssertion: check.Assertion{Source: check.SourceJSON, Op: check.OpExists},
 	})
+}
+
+func regionOptions(available, selected []string) []regionOption {
+	var out []regionOption
+	for _, r := range available {
+		out = append(out, regionOption{Name: r, Selected: slices.Contains(selected, r)})
+	}
+	for _, r := range selected {
+		if !slices.Contains(available, r) {
+			out = append(out, regionOption{Name: r, Selected: true, Unavailable: true})
+		}
+	}
+	return out
 }
 
 func formFromCheck(c store.Check) checkForm {
@@ -121,10 +154,10 @@ func formFromCheck(c store.Check) checkForm {
 		ID: c.ID, Name: c.Name, Method: c.Config.Method, URL: c.Config.URL,
 		IntervalSeconds: c.IntervalSeconds, TimeoutMS: c.TimeoutMS,
 		FollowRedirects: c.Config.FollowRedirects, Enabled: c.Enabled, Body: c.Config.Body,
-		Assertions: c.Config.Assertions,
+		Assertions: c.Config.Assertions, Regions: c.Regions,
 	}
-	for _, h := range c.Config.Headers {
-		row := headerRow{Name: h.Name, Secret: h.Secret}
+	for i, h := range c.Config.Headers {
+		row := headerRow{Name: h.Name, Secret: h.Secret, Ref: strconv.Itoa(i)}
 		if h.Secret {
 			row.HasStored = true // never send secret values back to the browser
 		} else {
@@ -165,17 +198,27 @@ func (s *Server) parseCheckForm(r *http.Request, existing *store.Check) (checkFo
 		problems = append(problems, "name is too long")
 	}
 
-	stored := map[string]string{} // lower(name) -> encrypted value
 	if existing != nil {
 		f.ID = existing.ID
-		for _, h := range existing.Config.Headers {
-			if h.Secret {
-				stored[strings.ToLower(h.Name)] = h.Value
-			}
+	}
+	// keep resolves a blank secret row to the saved value it refers to: the
+	// ref must name a secret header of this check with the same name, and
+	// each saved header can be kept by at most one row.
+	usedRefs := map[int]bool{}
+	keep := func(ref, name string) (string, bool) {
+		idx, err := strconv.Atoi(ref)
+		if err != nil || existing == nil || idx < 0 || idx >= len(existing.Config.Headers) || usedRefs[idx] {
+			return "", false
 		}
+		saved := existing.Config.Headers[idx]
+		if !saved.Secret || !strings.EqualFold(saved.Name, name) {
+			return "", false
+		}
+		usedRefs[idx] = true
+		return saved.Value, true
 	}
 
-	names, values, secrets := pf["header_name"], pf["header_value"], pf["header_secret"]
+	names, values, secrets, refs := pf["header_name"], pf["header_value"], pf["header_secret"], pf["header_ref"]
 	var headers []check.Header
 	for i, name := range names {
 		name = strings.TrimSpace(name)
@@ -184,20 +227,26 @@ func (s *Server) parseCheckForm(r *http.Request, existing *store.Check) (checkFo
 		if name == "" {
 			continue
 		}
-		row := headerRow{Name: name, Value: value, Secret: isSecret}
+		row := headerRow{Name: name, Value: value, Secret: isSecret, Ref: at(refs, i)}
 		h := check.Header{Name: name, Value: value, Secret: isSecret}
 		// Validate the plaintext: after encryption the value is always a
 		// valid header value, even when the secret itself is not.
 		if !httpguts.ValidHeaderFieldValue(value) {
 			problems = append(problems, "invalid value for header "+name)
 		}
+		// Secret values are measured here, as plaintext; ValidateForSave
+		// only sees their ciphertext. Kept (blank) secrets are not re-checked.
+		if isSecret && len(value) > check.MaxHeaderValue {
+			problems = append(problems, fmt.Sprintf("value of header %s exceeds %d bytes", name, check.MaxHeaderValue))
+		}
 		if isSecret {
 			if value == "" {
-				enc, ok := stored[strings.ToLower(name)]
-				if !ok {
+				enc, ok := keep(row.Ref, name)
+				if ok {
+					h.Value = enc
+				} else {
 					problems = append(problems, "secret header "+name+" needs a value")
 				}
-				h.Value = enc
 				row.HasStored = ok
 			} else if enc, err := s.box.Encrypt(value); err != nil {
 				return f, store.Check{}, err
@@ -208,6 +257,21 @@ func (s *Server) parseCheckForm(r *http.Request, existing *store.Check) (checkFo
 		f.Headers = append(f.Headers, row)
 		headers = append(headers, h)
 	}
+
+	for _, raw := range pf["regions"] {
+		reg, err := store.NormalizeRegion(raw)
+		if err != nil || reg == "" {
+			problems = append(problems, "invalid region "+strconv.Quote(raw))
+			continue
+		}
+		if !slices.Contains(f.Regions, reg) {
+			f.Regions = append(f.Regions, reg)
+		}
+	}
+	if len(f.Regions) > store.MaxRegionsPerCheck {
+		problems = append(problems, fmt.Sprintf("at most %d regions per check", store.MaxRegionsPerCheck))
+	}
+	slices.Sort(f.Regions)
 
 	sources, paths, ops, avals := pf["assert_source"], pf["assert_path"], pf["assert_op"], pf["assert_value"]
 	for i, src := range sources {
@@ -233,7 +297,7 @@ func (s *Server) parseCheckForm(r *http.Request, existing *store.Check) (checkFo
 	}
 
 	c := store.Check{
-		ID: f.ID, Name: f.Name, Type: check.TypeHTTP, Enabled: f.Enabled,
+		ID: f.ID, Name: f.Name, Type: check.TypeHTTP, Enabled: f.Enabled, Regions: f.Regions,
 		IntervalSeconds: f.IntervalSeconds, TimeoutMS: f.TimeoutMS,
 		Config: check.HTTPConfig{
 			Method: f.Method, URL: f.URL, Headers: headers, Body: f.Body,
@@ -241,9 +305,9 @@ func (s *Server) parseCheckForm(r *http.Request, existing *store.Check) (checkFo
 		},
 	}
 	spec := check.Spec{Type: c.Type, IntervalSeconds: c.IntervalSeconds, TimeoutMS: c.TimeoutMS, HTTP: &c.Config}
-	var previous []check.Assertion
+	var previous *check.HTTPConfig
 	if existing != nil {
-		previous = existing.Config.Assertions
+		previous = &existing.Config
 	}
 	if err := spec.ValidateForSave(previous); err != nil {
 		var ve *check.ValidationError

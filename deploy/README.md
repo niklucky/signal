@@ -32,7 +32,20 @@ Back up `SIGNAL_SECRET_KEY` somewhere safe. Without it, stored secret headers ca
 
 Application secrets stay in `/opt/signal/.env` on the host and never pass through GitHub. Workflows never run with secrets on pull requests from forks: CI uses `pull_request` (not `pull_request_target`), and deploys only run from the protected environment.
 
-## Running an agent
+## Running agents
+
+Shared-pool agents on your own servers:
+
+```sh
+# on the Signal host: create a token (valid 24h, one agent)
+docker compose exec server signal-server agent enroll-token -region eu-central
+# on the agent server: run the printed command
+curl -fsSL https://signal.example.com/install-agent.sh | sudo sh -s -- --server https://signal.example.com --token sig_enroll_...
+```
+
+Shared agents run every tenant's checks. Keep `--allow-private` off on them, and consider host-level egress filtering as defense in depth.
+
+The installer downloads binaries from GitHub releases, so tag a release (`git tag v0.2.0 && git push --tags`) before the first install. Or with Docker and a manual token:
 
 ```sh
 docker run -d --restart unless-stopped --name signal-agent \
@@ -40,5 +53,3 @@ docker run -d --restart unless-stopped --name signal-agent \
   -e SIGNAL_AGENT_TOKEN=sig_agent_... \
   ghcr.io/niklucky/signal-agent:edge
 ```
-
-A systemd install script is planned for M2.

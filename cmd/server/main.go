@@ -37,6 +37,9 @@ Usage:
   signal-server agent add -name N [-region R] [-org ID]
                                             create an agent and print its token;
                                             without -org it joins the shared pool
+  signal-server agent enroll-token [-region R] [-uses N] [-ttl 24h] [-org ID]
+                                            create an enrollment token for the install
+                                            script; without -org agents join the shared pool
   signal-server agent list                  list all agents
   signal-server agent rm -id ID             delete an agent
   signal-server version
@@ -284,6 +287,42 @@ func agentCmd(ctx context.Context, args []string) error {
 			}
 			fmt.Fprintf(os.Stderr, "created agent %q (id %d, %s). Token (shown once):\n", a.Name, a.ID, scope)
 			fmt.Println(token)
+			return nil
+		})
+	case "enroll-token":
+		fs := flag.NewFlagSet("agent enroll-token", flag.ExitOnError)
+		region := fs.String("region", "", "region for enrolled agents, e.g. eu-central")
+		uses := fs.Int("uses", 1, "how many agents may enroll with this token (1-100)")
+		ttl := fs.Duration("ttl", 24*time.Hour, "validity, e.g. 1h, 24h (max 168h)")
+		org := fs.Int64("org", 0, "org ID for private agents (default: shared pool)")
+		fs.Parse(args[1:])
+		reg, err := store.NormalizeRegion(*region)
+		if err != nil {
+			return err
+		}
+		if *uses < 1 || *uses > 100 {
+			return errors.New("-uses must be between 1 and 100")
+		}
+		if *ttl <= 0 || *ttl > 7*24*time.Hour {
+			return errors.New("-ttl must be between 1s and 168h")
+		}
+		var orgID *int64
+		if *org > 0 {
+			orgID = org
+		}
+		token := secret.NewToken(server.EnrollTokenPrefix)
+		return withStore(ctx, func(st *store.Store) error {
+			t, err := st.CreateEnrollmentToken(ctx, orgID, secret.HashToken(token), reg, *uses, time.Now().Add(*ttl))
+			if err != nil {
+				return err
+			}
+			scope := "shared pool"
+			if orgID != nil {
+				scope = fmt.Sprintf("org %d", *orgID)
+			}
+			base := strings.TrimRight(env("SIGNAL_BASE_URL", "https://signal.example.com"), "/")
+			fmt.Fprintf(os.Stderr, "enrollment token for %s, %d use(s), expires %s. Install with:\n\n", scope, t.UsesLeft, t.ExpiresAt.Format(time.RFC3339))
+			fmt.Printf("curl -fsSL %s/install-agent.sh | sudo sh -s -- --server %s --token %s\n", base, base, token)
 			return nil
 		})
 	case "list":

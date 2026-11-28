@@ -33,4 +33,7 @@ func (s *Server) cleanup(ctx context.Context) {
 	if _, err := s.store.DeleteExpiredSessions(ctx); err != nil {
 		slog.Error("session cleanup failed", "err", err)
 	}
+	if err := s.store.DeleteExpiredEnrollmentTokens(ctx); err != nil {
+		slog.Error("enrollment token cleanup failed", "err", err)
+	}
 }

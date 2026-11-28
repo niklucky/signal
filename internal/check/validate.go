@@ -89,8 +89,10 @@ func (s *Spec) Validate() error {
 
 // ValidateForSave applies Validate plus limits that only apply when a check
 // is created or edited. Agents use Validate alone, so tightening these limits
-// later never stops already-saved checks from running.
-func (s *Spec) ValidateForSave() error {
+// later never stops already-saved checks from running. Assertions identical
+// to one in previous (the saved version) are exempt, so unrelated edits to a
+// check with older, larger assertions still save.
+func (s *Spec) ValidateForSave(previous []Assertion) error {
 	err := s.Validate()
 	var p []string
 	var ve *ValidationError
@@ -101,6 +103,9 @@ func (s *Spec) ValidateForSave() error {
 	}
 	if s.HTTP != nil {
 		for i, a := range s.HTTP.Assertions {
+			if slices.Contains(previous, a) {
+				continue
+			}
 			if a.Source != SourceJSONSchema && len(a.Value) > MaxAssertionValue {
 				p = append(p, fmt.Sprintf("assertion %d: value exceeds %d bytes", i+1, MaxAssertionValue))
 			}

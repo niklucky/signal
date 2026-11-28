@@ -139,19 +139,28 @@ func (s *Server) handleAgentChecks(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleAgentResults(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	a := agentFrom(ctx)
-	var req ResultsRequest
+	// Decode the envelope first and each result separately, so one result
+	// that fails to decode (e.g. a number out of float64 range) is dropped
+	// on its own instead of rejecting the batch.
+	var envelope struct {
+		Results []json.RawMessage `json:"results"`
+	}
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxResultsBody))
-	if err := dec.Decode(&req); err != nil {
+	if err := dec.Decode(&envelope); err != nil {
 		http.Error(w, "invalid JSON body", http.StatusBadRequest)
 		return
 	}
-	if len(req.Results) > maxResultsPerPost {
+	if len(envelope.Results) > maxResultsPerPost {
 		http.Error(w, "too many results in one request", http.StatusRequestEntityTooLarge)
 		return
 	}
 	now := time.Now()
-	valid := req.Results[:0]
-	for _, res := range req.Results {
+	valid := make([]check.Result, 0, len(envelope.Results))
+	for _, raw := range envelope.Results {
+		var res check.Result
+		if err := json.Unmarshal(raw, &res); err != nil {
+			continue
+		}
 		// Drop results with implausible timestamps (clock skew, replay).
 		if res.StartedAt.After(now.Add(5*time.Minute)) || res.StartedAt.Before(now.Add(-7*24*time.Hour)) {
 			continue

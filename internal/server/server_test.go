@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/niklucky/signal/internal/check"
 	"github.com/niklucky/signal/internal/secret"
@@ -271,6 +272,17 @@ func TestEndToEnd(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK || rr.Accepted != 1 {
 		t.Fatalf("mixed batch: status %d, accepted %d, want 1", resp.StatusCode, rr.Accepted)
+	}
+
+	// A number outside float64 range fails to decode; only that result is dropped.
+	good.RunID = "run-3"
+	goodJSON, _ := json.Marshal(good)
+	raw := `{"results":[{"check_id":1,"started_at":"` + good.StartedAt.Format(time.RFC3339Nano) + `","ok":true,"timings":{"total_ms":1e400}},` + string(goodJSON) + `]}`
+	resp = agentReq(t, "POST", e.srv.URL+"/api/agent/v1/results", aliceToken, strings.NewReader(raw), nil)
+	json.NewDecoder(resp.Body).Decode(&rr)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || rr.Accepted != 1 {
+		t.Fatalf("out-of-range number: status %d, accepted %d, want 1", resp.StatusCode, rr.Accepted)
 	}
 
 	// The result shows on the dashboard and detail page; the chart has data.

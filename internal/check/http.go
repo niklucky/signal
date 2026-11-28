@@ -137,11 +137,14 @@ func runHTTP(ctx context.Context, s *Spec, opts RunOptions) Result {
 		// Read the rest (bounded, to defuse gzip bombs and endless streams)
 		// so a response that stalls, breaks or never ends after the kept
 		// prefix is reported as a failure, not as healthy.
-		extra, readErr = io.CopyN(io.Discard, resp.Body, maxDrain)
+		// One byte past the cap distinguishes "ends exactly at the cap"
+		// from "longer than the cap".
+		extra, readErr = io.CopyN(io.Discard, resp.Body, maxDrain+1)
 		switch {
 		case errors.Is(readErr, io.EOF):
 			readErr = nil
-		case readErr == nil: // hit the cap before EOF
+		case readErr == nil: // more than maxDrain bytes remained
+			extra = maxDrain
 			readErr = fmt.Errorf("response exceeds %d MiB; not read to the end", (opts.MaxBody+maxDrain)>>20)
 		}
 	}
@@ -192,7 +195,13 @@ func origin(u *url.URL) string {
 	if port == "" {
 		port = map[string]string{"http": "80", "https": "443"}[u.Scheme]
 	}
-	return u.Scheme + "://" + asciiLower(u.Hostname()) + ":" + port
+	host := u.Hostname()
+	if !strings.Contains(host, "%") {
+		// IPv6 zone identifiers (fe80::1%eth0) are case-sensitive interface
+		// names, so hosts with a zone are compared byte for byte.
+		host = asciiLower(host)
+	}
+	return u.Scheme + "://" + host + ":" + port
 }
 
 func asciiLower(s string) string {

@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -270,6 +271,9 @@ func TestOriginFolding(t *testing.T) {
 	if origin(parse("https://example.com")) == origin(parse("http://example.com")) {
 		t.Error("scheme change is an origin change")
 	}
+	if origin(parse("http://[fe80::1%25eth0]:8080")) == origin(parse("http://[fe80::1%25ETH0]:8080")) {
+		t.Error("IPv6 zone identifiers are case-sensitive")
+	}
 }
 
 func TestDrainCapFails(t *testing.T) {
@@ -294,8 +298,12 @@ func TestSaveOnlyLimits(t *testing.T) {
 	if err := s.Validate(); err != nil {
 		t.Fatalf("agents must keep running saved checks: %v", err)
 	}
-	if err := s.ValidateForSave(); err == nil {
+	if err := s.ValidateForSave(nil); err == nil {
 		t.Fatal("expected save-time value limit")
+	}
+	// Unchanged assertions from the saved version are exempt.
+	if err := s.ValidateForSave(s.HTTP.Assertions); err != nil {
+		t.Fatalf("unchanged legacy assertion should not block saving: %v", err)
 	}
 }
 
@@ -305,5 +313,26 @@ func TestDiagnosticsBounded(t *testing.T) {
 	res := evaluate(Assertion{Source: SourceJSON, Path: long, Op: OpExists}, r)
 	if res.OK || len(res.Path) > 300 || len(res.Message) > maxMessageLen+5 {
 		t.Fatalf("diagnostics not bounded: path %d, message %d", len(res.Path), len(res.Message))
+	}
+}
+
+func TestDrainExactlyAtCap(t *testing.T) {
+	const keep = 10
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", strconv.Itoa(keep+maxDrain))
+		chunk := make([]byte, 1<<20)
+		w.Write(chunk[:keep])
+		for range maxDrain >> 20 {
+			w.Write(chunk)
+		}
+	}))
+	defer srv.Close()
+	s := spec(srv.URL)
+	s.TimeoutMS = 10_000
+	opts := allowLocal
+	opts.MaxBody = keep
+	res := Run(context.Background(), s, opts)
+	if !res.OK || res.BodySize != keep+maxDrain {
+		t.Fatalf("complete response at the cap should pass: ok=%v size=%d err=%q", res.OK, res.BodySize, res.Error)
 	}
 }

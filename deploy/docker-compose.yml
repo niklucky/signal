@@ -1,0 +1,55 @@
+# Production stack: Caddy (TLS) → signal-server → Postgres.
+# Lives at /opt/signal on the host next to a .env file (see deploy/README.md).
+services:
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      SIGNAL_DOMAIN: ${SIGNAL_DOMAIN:?set SIGNAL_DOMAIN in .env}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - server
+
+  server:
+    image: ghcr.io/niklucky/signal-server:${SIGNAL_TAG:-edge}
+    restart: unless-stopped
+    environment:
+      # Password passed separately (pgx reads PGPASSWORD) so characters like
+      # "/" or "@" never need URL-encoding.
+      SIGNAL_DATABASE_URL: postgres://signal@db:5432/signal?sslmode=disable
+      PGPASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      SIGNAL_SECRET_KEY: ${SIGNAL_SECRET_KEY:?set SIGNAL_SECRET_KEY in .env}
+      SIGNAL_BASE_URL: https://${SIGNAL_DOMAIN}
+      SIGNAL_LISTEN: ":8080"
+      SIGNAL_COOKIE_SECURE: "true"
+      SIGNAL_TRUST_PROXY: "true"
+      SIGNAL_RETENTION_DAYS: ${SIGNAL_RETENTION_DAYS:-30}
+    depends_on:
+      db:
+        condition: service_healthy
+
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: signal
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: signal
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U signal"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  pgdata:
+  caddy_data:
+  caddy_config:

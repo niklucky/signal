@@ -1,0 +1,35 @@
+{{define "layout"}}<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="htmx-config" content='{"includeIndicatorStyles":false,"allowEval":false}'>
+<title>{{if .Title}}{{.Title}} · {{end}}Signal</title>
+<link rel="stylesheet" href="/static/vendor/pico.min.css">
+<link rel="stylesheet" href="/static/vendor/uPlot.min.css">
+<link rel="stylesheet" href="/static/app.css">
+<script src="/static/vendor/htmx.min.js" defer></script>
+<script src="/static/vendor/uPlot.iife.min.js" defer></script>
+<script src="/static/app.js" defer></script>
+</head>
+<body>
+<header class="container">
+  <nav>
+    <ul><li><a href="/" class="brand"><span class="logo" aria-hidden="true"></span>Signal</a></li></ul>
+    {{if .Session}}
+    <ul>
+      <li><a href="/"{{if eq .Nav "checks"}} aria-current="page"{{end}}>Checks</a></li>
+      <li><a href="/agents"{{if eq .Nav "agents"}} aria-current="page"{{end}}>Agents</a></li>
+      <li class="muted small">{{.Session.User.Email}}</li>
+      <li><form method="post" action="/logout" class="inline"><button type="submit" class="outline secondary small-btn">Sign out</button></form></li>
+    </ul>
+    {{end}}
+  </nav>
+</header>
+<main class="container">
+{{if .Flash}}<p class="flash" role="status">{{.Flash}}</p>{{end}}
+{{template "content" .}}
+</main>
+<footer class="container muted small">Signal {{.Version}}</footer>
+</body>
+</html>{{end}}

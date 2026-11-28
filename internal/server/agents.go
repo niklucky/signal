@@ -1,0 +1,70 @@
+package server
+
+import (
+	"net/http"
+	"strings"
+
+	"github.com/niklucky/signal/internal/secret"
+	"github.com/niklucky/signal/internal/store"
+)
+
+// AgentTokenPrefix makes agent tokens recognizable (e.g. by secret scanners).
+const AgentTokenPrefix = "sig_agent_"
+
+type agentsData struct {
+	Agents   []store.Agent
+	NewToken string
+	BaseURL  string
+}
+
+func (s *Server) handleAgents(w http.ResponseWriter, r *http.Request) {
+	s.renderAgents(w, r, "")
+}
+
+func (s *Server) renderAgents(w http.ResponseWriter, r *http.Request, token string) {
+	agents, err := s.store.ListAgents(r.Context(), sessionFrom(r.Context()).Org.ID)
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	s.render(w, r, http.StatusOK, "agents", "Agents", "agents", agentsData{Agents: agents, NewToken: token, BaseURL: s.cfg.BaseURL})
+}
+
+func (s *Server) handleCreateAgent(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 4<<10)
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	name := strings.TrimSpace(r.PostFormValue("name"))
+	region := strings.TrimSpace(r.PostFormValue("region"))
+	if name == "" || len(name) > 100 || len(region) > 50 {
+		s.setFlash(w, "Agent name is required (max 100 characters); region max 50.")
+		http.Redirect(w, r, "/agents", http.StatusSeeOther)
+		return
+	}
+	orgID := sessionFrom(r.Context()).Org.ID
+	token := secret.NewToken(AgentTokenPrefix)
+	if _, err := s.store.CreateAgent(r.Context(), &orgID, name, region, secret.HashToken(token)); err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	// Rendered directly (not redirected) so the token never sits in a URL or
+	// cookie. Prevent caching of the page holding it.
+	w.Header().Set("Cache-Control", "no-store")
+	s.renderAgents(w, r, token)
+}
+
+func (s *Server) handleDeleteAgent(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(r)
+	if !ok {
+		s.notFound(w, r)
+		return
+	}
+	if err := s.store.DeleteAgent(r.Context(), sessionFrom(r.Context()).Org.ID, id); err != nil {
+		s.storeErr(w, r, err)
+		return
+	}
+	s.setFlash(w, "Agent deleted.")
+	http.Redirect(w, r, "/agents", http.StatusSeeOther)
+}

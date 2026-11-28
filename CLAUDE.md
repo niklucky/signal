@@ -1,0 +1,17 @@
+# Signal
+
+Go monitoring service: `cmd/server` (UI + agent API), `cmd/agent` (runs checks). See README.md.
+
+## Commands
+- `make dev-db`: local Postgres on 127.0.0.1:5544 (creates `signal_test` DB too)
+- `make test-db`: full tests including Postgres integration tests (`SIGNAL_TEST_DATABASE_URL`; wipes that DB's schema)
+- `make lint`: vet + gofmt
+
+## Rules
+- Public repo: never commit secrets. `.env` is gitignored; CI runs gitleaks.
+- Every org-owned query takes `orgID` and filters by it. Return `store.ErrNotFound` for rows of other orgs (render 404, not 403).
+- Templates/JS: the CSP is `script-src 'self'`, so no inline scripts or `hx-on`/inline handlers. Behaviour goes in `internal/web/static/app.js`.
+- Secret header values are stored encrypted (`enc:v1:`), never rendered back, and decrypted only when building agent specs.
+- `internal/check` is the agent wire protocol; keep JSON field names backward compatible.
+- Agents must keep the private-address dial guard on by default (SSRF protection for shared agents).
+- New migrations: add `internal/store/migrations/NNNN_name.sql`; never edit applied ones.

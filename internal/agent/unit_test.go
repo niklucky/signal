@@ -1,0 +1,66 @@
+package agent
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/niklucky/signal/internal/check"
+)
+
+func TestUnauthorizedStopsJobs(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+	a, err := New(Config{ServerURL: srv.URL, Token: "sig_agent_x", Version: "test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	a.reconcile(ctx, []check.Spec{{ID: 1, Type: check.TypeHTTP, IntervalSeconds: 60, TimeoutMS: 1000,
+		HTTP: &check.HTTPConfig{Method: "GET", URL: "https://example.com"}}})
+	a.etag = `"x"`
+	if len(a.jobs) != 1 {
+		t.Fatalf("want 1 job, got %d", len(a.jobs))
+	}
+	if err := a.poll(ctx); err == nil || !strings.Contains(err.Error(), "stopped") {
+		t.Fatalf("expected token error, got %v", err)
+	}
+	if len(a.jobs) != 0 || a.etag != "" {
+		t.Fatalf("jobs not cleared after 401: %d jobs, etag %q", len(a.jobs), a.etag)
+	}
+	cancel()
+	a.wg.Wait()
+}
+
+func TestResultQueueBounds(t *testing.T) {
+	var q resultQueue
+	big := check.Result{Error: strings.Repeat("x", 1<<20)}
+	for range 10 {
+		q.push(big)
+	}
+	if n := q.batchLen(); n < 1 || n > 4 {
+		t.Fatalf("expected a byte-bounded batch of 1-4, got %d", n)
+	}
+	// The byte budget evicts the oldest results.
+	for range 40 {
+		q.push(big)
+	}
+	if q.bytes > maxBufferedBytes || q.len() >= 50 {
+		t.Fatalf("buffer not byte-bounded: %d results, %d bytes", q.len(), q.bytes)
+	}
+	q.pop(q.len())
+	if q.bytes != 0 {
+		t.Fatalf("bytes not reset: %d", q.bytes)
+	}
+	for range 1500 {
+		q.push(check.Result{})
+	}
+	if n := q.batchLen(); n != maxPerPost {
+		t.Fatalf("expected %d, got %d", maxPerPost, n)
+	}
+}

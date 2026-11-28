@@ -1,0 +1,38 @@
+{{define "content"}}
+<div class="page-head">
+  <h2>Checks</h2>
+  <a href="/checks/new" role="button">New check</a>
+</div>
+{{if not .Data.HasAgents}}
+<p class="notice">No agents yet. <a href="/agents">Add an agent</a> to start running checks.</p>
+{{end}}
+{{if .Data.Checks}}
+<div class="overflow-auto">
+<table class="striped">
+  <thead><tr><th>Status</th><th>Name</th><th>Uptime 24h</th><th>p95 24h</th><th>Agents</th><th>Last run</th></tr></thead>
+  {{template "rows" .Data}}
+</table>
+</div>
+{{else}}
+<p class="muted">No checks yet. <a href="/checks/new">Create your first check.</a></p>
+{{end}}
+{{end}}
+
+{{define "rows"}}
+<tbody id="check-rows" hx-get="/checks/rows" hx-trigger="every 30s" hx-swap="outerHTML">
+{{range .Checks}}
+<tr>
+  <td><span class="badge {{.Status}}">{{.Status}}</span></td>
+  <td>
+    <a href="/checks/{{.ID}}"><strong>{{.Name}}</strong></a><br>
+    <span class="muted small mono">{{.Method}} {{.URL}}</span>
+    {{if and .LastError (ne .Status "up")}}<br><span class="error small">{{.LastError}}</span>{{end}}
+  </td>
+  <td>{{pct .Uptime24h}}</td>
+  <td>{{msp .P95ms24h}}</td>
+  <td>{{if .AgentsTotal}}{{.AgentsUp}}/{{.AgentsTotal}}{{else}}–{{end}}</td>
+  <td class="small">{{agop .LastAt}}</td>
+</tr>
+{{end}}
+</tbody>
+{{end}}

@@ -1,0 +1,250 @@
+// Package server is the control plane: web UI, agent API and background jobs.
+package server
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"html/template"
+	"io/fs"
+	"log/slog"
+	"net/http"
+	"runtime/debug"
+	"strings"
+	"time"
+
+	"github.com/niklucky/signal/internal/secret"
+	"github.com/niklucky/signal/internal/store"
+	"github.com/niklucky/signal/internal/web"
+)
+
+// Config configures the server.
+type Config struct {
+	// BaseURL is the public URL, used in instructions shown to users.
+	BaseURL string
+	// CookieSecure marks session cookies Secure. Disable only for plain-HTTP
+	// local development.
+	CookieSecure bool
+	// TrustProxy uses the right-most X-Forwarded-For entry as the client IP.
+	// Enable only behind a reverse proxy that sets it.
+	TrustProxy    bool
+	RetentionDays int
+	Version       string
+}
+
+// Server serves the UI and the agent API.
+type Server struct {
+	cfg     Config
+	store   *store.Store
+	box     *secret.Box
+	pages   map[string]*template.Template
+	limiter *loginLimiter
+}
+
+// New builds a server and parses templates.
+func New(cfg Config, st *store.Store, box *secret.Box) (*Server, error) {
+	s := &Server{cfg: cfg, store: st, box: box, limiter: newLoginLimiter(10, 15*time.Minute)}
+	if err := s.parseTemplates(); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Server) parseTemplates() error {
+	s.pages = map[string]*template.Template{}
+	names, err := fs.Glob(web.Templates, "templates/*.html")
+	if err != nil {
+		return err
+	}
+	for _, name := range names {
+		if strings.HasSuffix(name, "/layout.html") {
+			continue
+		}
+		t, err := template.New("layout").Funcs(templateFuncs).ParseFS(web.Templates, "templates/layout.html", name)
+		if err != nil {
+			return fmt.Errorf("parsing %s: %w", name, err)
+		}
+		page := strings.TrimSuffix(strings.TrimPrefix(name, "templates/"), ".html")
+		s.pages[page] = t
+	}
+	return nil
+}
+
+// Handler returns the root HTTP handler.
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+
+	mux.HandleFunc("GET /healthz", s.handleHealth)
+	mux.Handle("GET /static/", http.StripPrefix("/static/", cacheStatic(http.FileServerFS(web.Static))))
+
+	// Agent API: bearer-token auth, no cookies.
+	mux.HandleFunc("GET /api/agent/v1/checks", s.agentAuth(s.handleAgentChecks))
+	mux.HandleFunc("POST /api/agent/v1/results", s.agentAuth(s.handleAgentResults))
+
+	// UI.
+	mux.HandleFunc("GET /login", s.handleLoginPage)
+	mux.HandleFunc("POST /login", s.handleLogin)
+	mux.HandleFunc("POST /logout", s.handleLogout)
+
+	mux.HandleFunc("GET /{$}", s.requireUser(s.handleDashboard))
+	mux.HandleFunc("GET /checks/rows", s.requireUser(s.handleDashboardRows))
+	mux.HandleFunc("GET /checks/new", s.requireUser(s.handleNewCheck))
+	mux.HandleFunc("POST /checks", s.requireUser(s.handleCreateCheck))
+	mux.HandleFunc("GET /checks/{id}", s.requireUser(s.handleCheckDetail))
+	mux.HandleFunc("GET /checks/{id}/edit", s.requireUser(s.handleEditCheck))
+	mux.HandleFunc("POST /checks/{id}", s.requireUser(s.handleUpdateCheck))
+	mux.HandleFunc("POST /checks/{id}/toggle", s.requireUser(s.handleToggleCheck))
+	mux.HandleFunc("POST /checks/{id}/delete", s.requireUser(s.handleDeleteCheck))
+	mux.HandleFunc("GET /checks/{id}/series.json", s.requireUser(s.handleCheckSeries))
+
+	mux.HandleFunc("GET /agents", s.requireUser(s.handleAgents))
+	mux.HandleFunc("POST /agents", s.requireUser(s.handleCreateAgent))
+	mux.HandleFunc("POST /agents/{id}/delete", s.requireUser(s.handleDeleteAgent))
+
+	// Rejects cross-origin state-changing browser requests (CSRF) using
+	// Sec-Fetch-Site/Origin. Agent requests carry neither header and pass.
+	csrf := http.NewCrossOriginProtection()
+	return recoverer(logRequests(securityHeaders(csrf.Handler(mux))))
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	defer cancel()
+	if err := s.store.Ping(ctx); err != nil {
+		http.Error(w, "database unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	w.Write([]byte("ok\n"))
+}
+
+// pageData is passed to every page template.
+type pageData struct {
+	Title   string
+	Nav     string
+	Session *store.Session
+	Flash   string
+	Version string
+	Data    any
+}
+
+func (s *Server) render(w http.ResponseWriter, r *http.Request, status int, page, title, nav string, data any) {
+	t, ok := s.pages[page]
+	if !ok {
+		s.serverError(w, r, fmt.Errorf("unknown page %q", page))
+		return
+	}
+	pd := pageData{Title: title, Nav: nav, Session: sessionFrom(r.Context()), Version: s.cfg.Version, Data: data, Flash: s.takeFlash(w, r)}
+	var buf strings.Builder
+	if err := t.ExecuteTemplate(&buf, "layout", pd); err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(status)
+	w.Write([]byte(buf.String()))
+}
+
+// renderPartial executes a named template from a page without the layout.
+func (s *Server) renderPartial(w http.ResponseWriter, r *http.Request, page, name string, data any) {
+	var buf strings.Builder
+	if err := s.pages[page].ExecuteTemplate(&buf, name, data); err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Write([]byte(buf.String()))
+}
+
+func (s *Server) errorPage(w http.ResponseWriter, r *http.Request, status int, title, msg string) {
+	s.render(w, r, status, "error", title, "", map[string]string{"Title": title, "Message": msg})
+}
+
+func (s *Server) notFound(w http.ResponseWriter, r *http.Request) {
+	s.errorPage(w, r, http.StatusNotFound, "Not found", "This page does not exist or you do not have access to it.")
+}
+
+func (s *Server) serverError(w http.ResponseWriter, r *http.Request, err error) {
+	slog.Error("request failed", "method", r.Method, "path", r.URL.Path, "err", err)
+	http.Error(w, "internal server error", http.StatusInternalServerError)
+}
+
+// storeErr maps store errors to responses.
+func (s *Server) storeErr(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, store.ErrNotFound) {
+		s.notFound(w, r)
+		return
+	}
+	s.serverError(w, r, err)
+}
+
+const flashCookie = "signal_flash"
+
+// setFlash stores a one-time message shown on the next page.
+func (s *Server) setFlash(w http.ResponseWriter, msg string) {
+	http.SetCookie(w, &http.Cookie{Name: flashCookie, Value: urlEncode(msg), Path: "/", HttpOnly: true,
+		Secure: s.cfg.CookieSecure, SameSite: http.SameSiteLaxMode, MaxAge: 60})
+}
+
+func (s *Server) takeFlash(w http.ResponseWriter, r *http.Request) string {
+	c, err := r.Cookie(flashCookie)
+	if err != nil {
+		return ""
+	}
+	http.SetCookie(w, &http.Cookie{Name: flashCookie, Path: "/", MaxAge: -1, HttpOnly: true, Secure: s.cfg.CookieSecure})
+	return urlDecode(c.Value)
+}
+
+func securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("Referrer-Policy", "same-origin")
+		next.ServeHTTP(w, r)
+	})
+}
+
+func cacheStatic(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "public, max-age=3600")
+		next.ServeHTTP(w, r)
+	})
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (s *statusRecorder) WriteHeader(code int) {
+	s.status = code
+	s.ResponseWriter.WriteHeader(code)
+}
+
+func logRequests(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(rec, r)
+		if strings.HasPrefix(r.URL.Path, "/static/") || r.URL.Path == "/healthz" {
+			return
+		}
+		slog.Debug("request", "method", r.Method, "path", r.URL.Path, "status", rec.status, "dur", time.Since(start))
+	})
+}
+
+func recoverer(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if v := recover(); v != nil {
+				if v == http.ErrAbortHandler {
+					panic(v)
+				}
+				slog.Error("panic", "path", r.URL.Path, "panic", v, "stack", string(debug.Stack()))
+				http.Error(w, "internal server error", http.StatusInternalServerError)
+			}
+		}()
+		next.ServeHTTP(w, r)
+	})
+}

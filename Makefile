@@ -1,54 +1,40 @@
-.PHONY: all build dev css css-watch templ templ-watch test deps clean
+VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+LDFLAGS := -s -w -X main.version=$(VERSION)
 
-BINARY := signal
-BIN_DIR := bin
-TAILWIND_VERSION := v3.4.17
-TAILWIND_BIN := $(BIN_DIR)/tailwindcss
-TEMPL_BIN := $(BIN_DIR)/templ
-GOOS := $(shell go env GOOS)
-GOARCH := $(shell go env GOARCH)
+# Load .env for local runs if present.
+ifneq (,$(wildcard .env))
+include .env
+export
+endif
 
-all: build
+.PHONY: build test test-db lint dev-db run-server run-agent docker
 
-$(BIN_DIR):
-	mkdir -p $(BIN_DIR)
-
-$(TEMPL_BIN): | $(BIN_DIR)
-	go install github.com/a-h/templ/cmd/templ@latest
-	cp $(shell go env GOPATH)/bin/templ $(TEMPL_BIN)
-
-$(TAILWIND_BIN): | $(BIN_DIR)
-	curl -sL "https://github.com/tailwindlabs/tailwindcss/releases/download/$(TAILWIND_VERSION)/tailwindcss-$(subst darwin,macos,$(GOOS))-$(GOARCH)" -o $(TAILWIND_BIN)
-	chmod +x $(TAILWIND_BIN)
-
-deps: $(TEMPL_BIN) $(TAILWIND_BIN)
-
-css: $(TAILWIND_BIN)
-	$(TAILWIND_BIN) -i web/static/css/input.css -o web/static/css/main.css --minify
-
-css-watch: $(TAILWIND_BIN)
-	$(TAILWIND_BIN) -i web/static/css/input.css -o web/static/css/main.css --watch
-
-templ: $(TEMPL_BIN)
-	$(TEMPL_BIN) generate
-
-templ-watch: $(TEMPL_BIN)
-	$(TEMPL_BIN) generate --watch
-
-dev:
-	$(MAKE) css
-	$(MAKE) templ
-	go run ./cmd/server -config config.yaml
-
-build: deps
-	$(MAKE) css
-	$(MAKE) templ
-	go build -o $(BINARY) ./cmd/server
+build:
+	CGO_ENABLED=0 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/signal-server ./cmd/server
+	CGO_ENABLED=0 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/signal-agent ./cmd/agent
 
 test:
-	go test ./...
+	go test -race ./...
 
-clean:
-	rm -f $(BINARY) web/static/css/main.css
-	rm -rf $(BIN_DIR)
-	find web/templates -name '*_templ.go' -delete
+# Also runs database integration tests against the dev database.
+test-db:
+	SIGNAL_TEST_DATABASE_URL=postgres://signal:signal@127.0.0.1:5544/signal_test?sslmode=disable go test -race -p 1 ./...
+
+lint:
+	go vet ./...
+	test -z "$$(gofmt -l .)"
+
+dev-db:
+	docker compose up -d --wait db
+	docker compose exec db psql -U signal -tc "SELECT 1 FROM pg_database WHERE datname='signal_test'" | grep -q 1 || \
+		docker compose exec db psql -U signal -c "CREATE DATABASE signal_test"
+
+run-server:
+	go run ./cmd/server
+
+run-agent:
+	go run ./cmd/agent
+
+docker:
+	docker build --target server -t signal-server:$(VERSION) --build-arg VERSION=$(VERSION) .
+	docker build --target agent -t signal-agent:$(VERSION) --build-arg VERSION=$(VERSION) .

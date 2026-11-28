@@ -1,0 +1,62 @@
+name: Deploy
+
+# Deploys the published server image to our instance over SSH.
+#
+# All runtime secrets (database password, SIGNAL_SECRET_KEY) live only in
+# /opt/signal/.env on the host; they never pass through GitHub. The only
+# GitHub secrets are the SSH key and pinned host key, scoped to the
+# "production" environment (configure required reviewers there).
+#
+# Setup: Settings → Environments → production
+#   secrets:   DEPLOY_SSH_KEY (private key of a deploy-only user)
+#              DEPLOY_KNOWN_HOSTS (output of `ssh-keyscan -t ed25519 <host>`)
+#   variables: DEPLOY_HOST, DEPLOY_USER
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Image tag to deploy (e.g. edge, 0.1.0, sha-abc1234)
+        required: true
+        default: edge
+
+permissions: {}
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: production
+    # Only deploy workflow definitions from main (also enforce this with a
+    # deployment branch policy on the environment).
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+    steps:
+      - name: Validate tag
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          [[ "$TAG" =~ ^[A-Za-z0-9._-]{1,64}$ ]] || { echo "invalid tag"; exit 1; }
+      - name: Configure SSH
+        env:
+          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+      - name: Deploy
+        env:
+          TAG: ${{ inputs.tag }}
+          HOST: ${{ vars.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ vars.DEPLOY_USER }}
+        run: |
+          ssh -i ~/.ssh/id_deploy -o StrictHostKeyChecking=yes "$DEPLOY_USER@$HOST" \
+            "cd /opt/signal && SIGNAL_TAG='$TAG' docker compose pull server && SIGNAL_TAG='$TAG' docker compose up -d --remove-orphans && docker image prune -f"
+      - name: Clean up
+        if: always()
+        run: rm -f ~/.ssh/id_deploy

@@ -352,6 +352,7 @@ func (q *resultQueue) pop(n int) {
 	for _, s := range q.sizes[:n] {
 		q.bytes -= s
 	}
+	clear(q.items[:n]) // release sent/evicted results to the GC
 	q.items = q.items[n:]
 	q.sizes = q.sizes[n:]
 	if len(q.items) == 0 {

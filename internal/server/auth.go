@@ -210,11 +210,11 @@ func (l *loginLimiter) reserve(ip string) bool {
 				delete(l.seen, k)
 			}
 		}
-		// Hard cap under a distributed flood: forget everything rather
-		// than grow without bound (bcryptSlots still bounds CPU).
-		if len(l.seen) > 100_000 {
-			clear(l.seen)
-		}
+	}
+	// Hard cap under a distributed flood, checked on every call: forget
+	// everything rather than grow without bound (bcryptSlots bounds CPU).
+	if len(l.seen) > 100_000 {
+		clear(l.seen)
 	}
 	a, ok := l.seen[ip]
 	if !ok || now.After(a.reset) {

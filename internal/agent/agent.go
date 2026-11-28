@@ -44,6 +44,7 @@ var (
 	maxBuffered         = 10_000
 	maxPerPost          = 1000
 	maxPostBytes        = 4 << 20
+	maxBufferedBytes    = 32 << 20
 	// initialDelay spreads check start times across their interval.
 	initialDelay = func(interval time.Duration) time.Duration { return rand.N(interval) }
 )
@@ -275,7 +276,7 @@ func (a *Agent) runJob(ctx context.Context, s check.Spec) {
 
 // sender batches results and posts them until the results channel closes.
 func (a *Agent) sender() {
-	var buf []check.Result
+	var q resultQueue
 	var retryAt time.Time
 	var backoff time.Duration
 	t := time.NewTicker(flushInterval)
@@ -284,21 +285,20 @@ func (a *Agent) sender() {
 		if time.Now().Before(retryAt) {
 			return // still backing off after a failed post
 		}
-		for len(buf) > 0 {
-			n := batchLen(buf)
+		for q.len() > 0 {
+			n := q.batchLen()
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			err := a.post(ctx, buf[:n])
+			err := a.post(ctx, q.items[:n])
 			cancel()
 			if err != nil {
 				backoff = min(max(backoff*2, flushInterval), 2*time.Minute)
 				retryAt = time.Now().Add(backoff)
-				slog.Error("sending results failed; will retry", "err", err, "buffered", len(buf), "retry_in", backoff)
+				slog.Error("sending results failed; will retry", "err", err, "buffered", q.len(), "retry_in", backoff)
 				return
 			}
 			backoff, retryAt = 0, time.Time{}
-			buf = buf[n:]
+			q.pop(n)
 		}
-		buf = nil
 	}
 	for {
 		select {
@@ -308,13 +308,10 @@ func (a *Agent) sender() {
 				flush()
 				return
 			}
-			buf = append(buf, res)
-			if len(buf) > maxBuffered {
-				drop := len(buf) - maxBuffered
-				slog.Warn("result buffer full, dropping oldest results", "dropped", drop)
-				buf = buf[drop:]
+			if dropped := q.push(res); dropped > 0 {
+				slog.Warn("result buffer full, dropping oldest results", "dropped", dropped)
 			}
-			if len(buf) >= flushSize {
+			if q.len() >= flushSize {
 				flush()
 			}
 		case <-t.C:
@@ -323,24 +320,60 @@ func (a *Agent) sender() {
 	}
 }
 
+// resultQueue buffers results with their encoded sizes, bounded both by
+// count and by bytes so an outage cannot exhaust agent memory.
+type resultQueue struct {
+	items []check.Result
+	sizes []int
+	bytes int
+}
+
+func (q *resultQueue) len() int { return len(q.items) }
+
+// push appends a result and evicts the oldest ones over budget, returning
+// how many were dropped.
+func (q *resultQueue) push(r check.Result) int {
+	size := 1
+	if b, err := json.Marshal(r); err == nil {
+		size += len(b)
+	}
+	q.items = append(q.items, r)
+	q.sizes = append(q.sizes, size)
+	q.bytes += size
+	dropped := 0
+	for len(q.items) > 1 && (len(q.items) > maxBuffered || q.bytes > maxBufferedBytes) {
+		q.pop(1)
+		dropped++
+	}
+	return dropped
+}
+
+func (q *resultQueue) pop(n int) {
+	for _, s := range q.sizes[:n] {
+		q.bytes -= s
+	}
+	q.items = q.items[n:]
+	q.sizes = q.sizes[n:]
+	if len(q.items) == 0 {
+		q.items, q.sizes, q.bytes = nil, nil, 0
+	}
+}
+
 // batchLen returns how many leading results fit in one request: at most
 // maxPerPost and maxPostBytes of JSON (the server rejects bodies over 8 MiB).
 // A single oversized result is sent alone and dropped by the server.
-func batchLen(results []check.Result) int {
+func (q *resultQueue) batchLen() int {
 	size := 0
-	for i, r := range results {
+	for i, s := range q.sizes {
 		if i >= maxPerPost {
 			return i
 		}
-		b, err := json.Marshal(r)
-		if err == nil {
-			size += len(b) + 1
-		}
+		size += s
 		if size > maxPostBytes && i > 0 {
 			return i
 		}
 	}
-	return len(results)
+	return len(q.sizes)
 }
 
 func newRunID() string {

@@ -181,10 +181,11 @@ func (s *Server) clientIP(r *http.Request) string {
 
 // loginLimiter allows a fixed number of failed logins per IP per window.
 type loginLimiter struct {
-	mu     sync.Mutex
-	max    int
-	window time.Duration
-	seen   map[string]*attempts
+	mu        sync.Mutex
+	max       int
+	window    time.Duration
+	seen      map[string]*attempts
+	lastSweep time.Time
 }
 
 type attempts struct {
@@ -202,7 +203,8 @@ func (l *loginLimiter) reserve(ip string) bool {
 	defer l.mu.Unlock()
 	now := time.Now()
 	// Opportunistic cleanup keeps the map bounded by active attackers.
-	if len(l.seen) > 10_000 {
+	if len(l.seen) > 10_000 && now.Sub(l.lastSweep) > time.Minute {
+		l.lastSweep = now
 		for k, a := range l.seen {
 			if now.After(a.reset) {
 				delete(l.seen, k)

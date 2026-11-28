@@ -241,7 +241,7 @@ func (s *Server) parseCheckForm(r *http.Request, existing *store.Check) (checkFo
 		},
 	}
 	spec := check.Spec{Type: c.Type, IntervalSeconds: c.IntervalSeconds, TimeoutMS: c.TimeoutMS, HTTP: &c.Config}
-	if err := spec.Validate(); err != nil {
+	if err := spec.ValidateForSave(); err != nil {
 		var ve *check.ValidationError
 		if !errors.As(err, &ve) {
 			return f, c, err

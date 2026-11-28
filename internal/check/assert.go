@@ -22,16 +22,22 @@ type response struct {
 	totalMS    float64
 }
 
-// maxActualLen bounds how much of an actual value is echoed into results.
-const maxActualLen = 200
+// Bounds on what assertion results echo back, keeping each result small.
+const (
+	maxActualLen  = 200
+	maxMessageLen = 1000
+)
 
-func evaluate(a Assertion, r *response) AssertionResult {
-	res := AssertionResult{Assertion: a}
+func evaluate(a Assertion, r *response) (res AssertionResult) {
+	res = AssertionResult{Assertion: a}
 	// Keep results small: schemas are dropped, other values truncated.
 	if a.Source == SourceJSONSchema {
 		res.Value = ""
 	}
 	res.Value = truncate(res.Value, maxActualLen)
+	res.Path = truncate(res.Path, maxActualLen)
+	// Named result so the deferred cap applies to every return path.
+	defer func() { res.Message = truncate(res.Message, maxMessageLen) }()
 	actual, present, err := extract(a, r)
 	if err != nil {
 		res.Message = err.Error()
@@ -208,7 +214,7 @@ func parseCodeRanges(s string) ([][2]int, error) {
 func describeFailure(a Assertion, actual string, present bool) string {
 	subject := a.Source
 	if a.Path != "" {
-		subject += " " + a.Path
+		subject += " " + truncate(a.Path, 80)
 	}
 	switch {
 	case a.Op == OpExists:

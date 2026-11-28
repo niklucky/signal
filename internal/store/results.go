@@ -34,6 +34,7 @@ func (s *Store) InsertResults(ctx context.Context, a Agent, results []check.Resu
 			(check_id, agent_id, started_at, ok, status_code, error, total_ms, dns_ms, connect_ms, tls_ms, ttfb_ms, body_size, tls_expires_at, assertions, run_id)
 			SELECT c.id, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15
 			FROM checks c WHERE c.id = $1 AND ($16::bigint IS NULL OR c.org_id = $16)
+			FOR KEY SHARE OF c -- skip checks being deleted instead of failing the FK and the batch
 			ON CONFLICT (agent_id, run_id) DO NOTHING`,
 			r.CheckID, a.ID, r.StartedAt, r.OK, r.StatusCode, r.Error,
 			r.Timings.TotalMS, r.Timings.DNSMS, r.Timings.ConnectMS, r.Timings.TLSMS, r.Timings.TTFBMS,

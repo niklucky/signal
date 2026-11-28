@@ -135,12 +135,14 @@ func runHTTP(ctx context.Context, s *Spec, opts RunOptions) Result {
 	var extra int64
 	if readErr == nil {
 		// Read the rest (bounded, to defuse gzip bombs and endless streams)
-		// so a response that stalls or breaks after the kept prefix is
-		// reported as a failure, not as healthy. Past the bound we stop and
-		// BodySize becomes a lower bound.
+		// so a response that stalls, breaks or never ends after the kept
+		// prefix is reported as a failure, not as healthy.
 		extra, readErr = io.CopyN(io.Discard, resp.Body, maxDrain)
-		if errors.Is(readErr, io.EOF) {
+		switch {
+		case errors.Is(readErr, io.EOF):
 			readErr = nil
+		case readErr == nil: // hit the cap before EOF
+			readErr = fmt.Errorf("response exceeds %d MiB; not read to the end", (opts.MaxBody+maxDrain)>>20)
 		}
 	}
 	total := time.Since(start)
@@ -173,7 +175,7 @@ func runHTTP(ctx context.Context, s *Spec, opts RunOptions) Result {
 	if !res.OK {
 		for _, ar := range res.Assertions {
 			if !ar.OK {
-				res.Error = "assertion failed: " + ar.Message
+				res.Error = "assertion failed: " + truncate(ar.Message, maxMessageLen)
 				break
 			}
 		}
@@ -182,12 +184,25 @@ func runHTTP(ctx context.Context, s *Spec, opts RunOptions) Result {
 }
 
 // origin returns scheme://host:port with the default port made explicit.
+// Only ASCII letters are case-folded: Unicode folding can make distinct
+// internationalized hosts compare equal, so any non-ASCII difference counts
+// as a different origin.
 func origin(u *url.URL) string {
 	port := u.Port()
 	if port == "" {
 		port = map[string]string{"http": "80", "https": "443"}[u.Scheme]
 	}
-	return u.Scheme + "://" + strings.ToLower(u.Hostname()) + ":" + port
+	return u.Scheme + "://" + asciiLower(u.Hostname()) + ":" + port
+}
+
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if 'A' <= c && c <= 'Z' {
+			b[i] = c + ('a' - 'A')
+		}
+	}
+	return string(b)
 }
 
 func describeError(err error, timeout time.Duration) string {

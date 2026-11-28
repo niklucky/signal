@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -254,5 +255,55 @@ func TestEqualitySemantics(t *testing.T) {
 		if res.OK != tc.want {
 			t.Errorf("%+v: ok=%v, want %v (%s)", tc.a, res.OK, tc.want, res.Error)
 		}
+	}
+}
+
+func TestOriginFolding(t *testing.T) {
+	parse := func(s string) *url.URL { u, _ := url.Parse(s); return u }
+	if origin(parse("https://API.example.com/x")) != origin(parse("https://api.example.com:443/y")) {
+		t.Error("ASCII case and default port should not change the origin")
+	}
+	// KELVIN SIGN (U+212A) lowercases to ASCII "k" under Unicode folding.
+	if origin(parse("https://key.example.com")) == origin(parse("https://Key.example.com")) {
+		t.Error("non-ASCII hostnames must not fold onto ASCII ones")
+	}
+	if origin(parse("https://example.com")) == origin(parse("http://example.com")) {
+		t.Error("scheme change is an origin change")
+	}
+}
+
+func TestDrainCapFails(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		chunk := make([]byte, 1<<20)
+		for range 40 {
+			if _, err := w.Write(chunk); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+	s := spec(srv.URL)
+	s.TimeoutMS = 10_000
+	if res := Run(context.Background(), s, allowLocal); res.OK || !strings.Contains(res.Error, "not read to the end") {
+		t.Fatalf("expected oversized response to fail, got ok=%v err=%q", res.OK, res.Error)
+	}
+}
+
+func TestSaveOnlyLimits(t *testing.T) {
+	s := spec("https://example.com", Assertion{Source: SourceBody, Op: OpContains, Value: strings.Repeat("a", MaxAssertionValue+1)})
+	if err := s.Validate(); err != nil {
+		t.Fatalf("agents must keep running saved checks: %v", err)
+	}
+	if err := s.ValidateForSave(); err == nil {
+		t.Fatal("expected save-time value limit")
+	}
+}
+
+func TestDiagnosticsBounded(t *testing.T) {
+	long := strings.Repeat("p", 5000)
+	r := &response{statusCode: 200, body: []byte(`{}`)}
+	res := evaluate(Assertion{Source: SourceJSON, Path: long, Op: OpExists}, r)
+	if res.OK || len(res.Path) > 300 || len(res.Message) > maxMessageLen+5 {
+		t.Fatalf("diagnostics not bounded: path %d, message %d", len(res.Path), len(res.Message))
 	}
 }

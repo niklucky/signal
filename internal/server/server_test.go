@@ -258,6 +258,21 @@ func TestEndToEnd(t *testing.T) {
 		t.Fatalf("expected 1 stored result after retry, got %d", len(stored))
 	}
 
+	// Implausible numbers are dropped without rejecting the rest of the batch.
+	bad := res
+	bad.RunID, bad.StatusCode = "run-bad", 99999
+	inf := res
+	inf.RunID, inf.Timings.TotalMS = "run-inf", 1e300
+	good := res
+	good.RunID = "run-2"
+	payload, _ = json.Marshal(server.ResultsRequest{Results: []check.Result{bad, inf, good}})
+	resp = agentReq(t, "POST", e.srv.URL+"/api/agent/v1/results", aliceToken, strings.NewReader(string(payload)), nil)
+	json.NewDecoder(resp.Body).Decode(&rr)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || rr.Accepted != 1 {
+		t.Fatalf("mixed batch: status %d, accepted %d, want 1", resp.StatusCode, rr.Accepted)
+	}
+
 	// The result shows on the dashboard and detail page; the chart has data.
 	_, page = get(t, alice, e.srv.URL+"/")
 	if !strings.Contains(page, "API renamed") || !strings.Contains(page, `badge up`) {

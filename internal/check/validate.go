@@ -23,6 +23,7 @@ const (
 	MaxAssertions      = 50
 	MaxSchemaSize      = 64 << 10
 	MaxAssertionValue  = 4 << 10
+	MaxAssertionPath   = 1 << 10
 )
 
 var allowedMethods = []string{
@@ -78,6 +79,34 @@ func (s *Spec) Validate() error {
 			p = append(p, "missing HTTP configuration")
 		} else {
 			p = append(p, s.HTTP.problems()...)
+		}
+	}
+	if len(p) > 0 {
+		return &ValidationError{Problems: p}
+	}
+	return nil
+}
+
+// ValidateForSave applies Validate plus limits that only apply when a check
+// is created or edited. Agents use Validate alone, so tightening these limits
+// later never stops already-saved checks from running.
+func (s *Spec) ValidateForSave() error {
+	err := s.Validate()
+	var p []string
+	var ve *ValidationError
+	if errors.As(err, &ve) {
+		p = ve.Problems
+	} else if err != nil {
+		return err
+	}
+	if s.HTTP != nil {
+		for i, a := range s.HTTP.Assertions {
+			if a.Source != SourceJSONSchema && len(a.Value) > MaxAssertionValue {
+				p = append(p, fmt.Sprintf("assertion %d: value exceeds %d bytes", i+1, MaxAssertionValue))
+			}
+			if len(a.Path) > MaxAssertionPath {
+				p = append(p, fmt.Sprintf("assertion %d: path exceeds %d bytes", i+1, MaxAssertionPath))
+			}
 		}
 	}
 	if len(p) > 0 {
@@ -149,9 +178,6 @@ func validateAssertion(a Assertion) error {
 	}
 	if !slices.Contains(ops, a.Op) {
 		return fmt.Errorf("operator %q is not supported for %s", a.Op, a.Source)
-	}
-	if a.Source != SourceJSONSchema && len(a.Value) > MaxAssertionValue {
-		return fmt.Errorf("value exceeds %d bytes", MaxAssertionValue)
 	}
 	switch a.Source {
 	case SourceHeader:

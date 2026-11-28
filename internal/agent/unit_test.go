@@ -37,17 +37,30 @@ func TestUnauthorizedStopsJobs(t *testing.T) {
 	a.wg.Wait()
 }
 
-func TestBatchLenBytes(t *testing.T) {
+func TestResultQueueBounds(t *testing.T) {
+	var q resultQueue
 	big := check.Result{Error: strings.Repeat("x", 1<<20)}
-	results := make([]check.Result, 10)
-	for i := range results {
-		results[i] = big
+	for range 10 {
+		q.push(big)
 	}
-	if n := batchLen(results); n < 1 || n > 4 {
+	if n := q.batchLen(); n < 1 || n > 4 {
 		t.Fatalf("expected a byte-bounded batch of 1-4, got %d", n)
 	}
-	small := make([]check.Result, 1500)
-	if n := batchLen(small); n != maxPerPost {
+	// The byte budget evicts the oldest results.
+	for range 40 {
+		q.push(big)
+	}
+	if q.bytes > maxBufferedBytes || q.len() >= 50 {
+		t.Fatalf("buffer not byte-bounded: %d results, %d bytes", q.len(), q.bytes)
+	}
+	q.pop(q.len())
+	if q.bytes != 0 {
+		t.Fatalf("bytes not reset: %d", q.bytes)
+	}
+	for range 1500 {
+		q.push(check.Result{})
+	}
+	if n := q.batchLen(); n != maxPerPost {
 		t.Fatalf("expected %d, got %d", maxPerPost, n)
 	}
 }

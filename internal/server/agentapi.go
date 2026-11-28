@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -75,6 +76,21 @@ func clip(s string, n int) string {
 	return s
 }
 
+// plausibleNumbers rejects results whose numbers would fail to encode
+// (int4 status code) or turn into Infinity in real columns and charts.
+func plausibleNumbers(r *check.Result) bool {
+	if r.StatusCode < 0 || r.StatusCode > 999 || r.BodySize < 0 || r.CheckID <= 0 {
+		return false
+	}
+	const maxMS = 24 * 60 * 60 * 1000 // a day; checks time out after a minute
+	for _, v := range []float64{r.Timings.TotalMS, r.Timings.DNSMS, r.Timings.ConnectMS, r.Timings.TLSMS, r.Timings.TTFBMS} {
+		if math.IsNaN(v) || v < 0 || v > maxMS {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Server) handleAgentChecks(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	a := agentFrom(ctx)
@@ -138,6 +154,9 @@ func (s *Server) handleAgentResults(w http.ResponseWriter, r *http.Request) {
 	for _, res := range req.Results {
 		// Drop results with implausible timestamps (clock skew, replay).
 		if res.StartedAt.After(now.Add(5*time.Minute)) || res.StartedAt.Before(now.Add(-7*24*time.Hour)) {
+			continue
+		}
+		if !plausibleNumbers(&res) {
 			continue
 		}
 		res.Error = clip(res.Error, maxErrorLen)

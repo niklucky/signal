@@ -1,0 +1,190 @@
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"time"
+
+	"github.com/niklucky/signal/internal/check"
+)
+
+// Check is a stored check definition. Secret header values in Config are
+// encrypted; callers decrypt before handing specs to agents.
+type Check struct {
+	ID              int64
+	OrgID           int64
+	Name            string
+	Type            string
+	Enabled         bool
+	IntervalSeconds int
+	TimeoutMS       int
+	Config          check.HTTPConfig
+	CreatedAt       time.Time
+	UpdatedAt       time.Time
+}
+
+const checkCols = `id, org_id, name, type, enabled, interval_seconds, timeout_ms, config, created_at, updated_at`
+
+func scanCheck(row interface{ Scan(...any) error }) (Check, error) {
+	var c Check
+	var cfg []byte
+	if err := row.Scan(&c.ID, &c.OrgID, &c.Name, &c.Type, &c.Enabled, &c.IntervalSeconds, &c.TimeoutMS, &cfg, &c.CreatedAt, &c.UpdatedAt); err != nil {
+		return c, err
+	}
+	return c, json.Unmarshal(cfg, &c.Config)
+}
+
+// CreateCheck inserts a check and returns it with ID set.
+func (s *Store) CreateCheck(ctx context.Context, c Check) (Check, error) {
+	cfg, err := json.Marshal(c.Config)
+	if err != nil {
+		return c, err
+	}
+	return scanCheck(s.pool.QueryRow(ctx, `
+		INSERT INTO checks (org_id, name, type, enabled, interval_seconds, timeout_ms, config)
+		VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING `+checkCols,
+		c.OrgID, c.Name, c.Type, c.Enabled, c.IntervalSeconds, c.TimeoutMS, cfg))
+}
+
+// UpdateCheck saves a check owned by c.OrgID.
+func (s *Store) UpdateCheck(ctx context.Context, c Check) error {
+	cfg, err := json.Marshal(c.Config)
+	if err != nil {
+		return err
+	}
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE checks SET name = $3, enabled = $4, interval_seconds = $5, timeout_ms = $6, config = $7, updated_at = now()
+		WHERE id = $1 AND org_id = $2`,
+		c.ID, c.OrgID, c.Name, c.Enabled, c.IntervalSeconds, c.TimeoutMS, cfg)
+	if err == nil && tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return err
+}
+
+// SetCheckEnabled pauses or resumes a check.
+func (s *Store) SetCheckEnabled(ctx context.Context, orgID, id int64, enabled bool) error {
+	tag, err := s.pool.Exec(ctx,
+		`UPDATE checks SET enabled = $3, updated_at = now() WHERE id = $1 AND org_id = $2`, id, orgID, enabled)
+	if err == nil && tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return err
+}
+
+// GetCheck returns a check owned by orgID.
+func (s *Store) GetCheck(ctx context.Context, orgID, id int64) (Check, error) {
+	c, err := scanCheck(s.pool.QueryRow(ctx, `SELECT `+checkCols+` FROM checks WHERE id = $1 AND org_id = $2`, id, orgID))
+	return c, notFound(err)
+}
+
+// DeleteCheck deletes a check and its results.
+func (s *Store) DeleteCheck(ctx context.Context, orgID, id int64) error {
+	tag, err := s.pool.Exec(ctx, `DELETE FROM checks WHERE id = $1 AND org_id = $2`, id, orgID)
+	if err == nil && tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return err
+}
+
+// ChecksForAgent returns the enabled checks an agent should run: its org's
+// checks, or every org's checks for a shared agent.
+func (s *Store) ChecksForAgent(ctx context.Context, a Agent) ([]Check, error) {
+	rows, err := s.pool.Query(ctx, `SELECT `+checkCols+` FROM checks
+		WHERE enabled AND ($1::bigint IS NULL OR org_id = $1)
+		ORDER BY id`, a.OrgID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Check
+	for rows.Next() {
+		c, err := scanCheck(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// CheckSummary is a dashboard row.
+type CheckSummary struct {
+	ID              int64
+	Name            string
+	URL             string
+	Method          string
+	Enabled         bool
+	IntervalSeconds int
+	// Status is "up", "down", "degraded" (some agents failing) or "pending".
+	Status      string
+	LastAt      *time.Time
+	LastError   string
+	Uptime24h   *float64
+	P95ms24h    *float64
+	Checks24h   int64
+	AgentsUp    int
+	AgentsTotal int
+}
+
+// ListCheckSummaries returns every check of an org with its current status.
+// Status considers each agent's latest result within 3 intervals.
+func (s *Store) ListCheckSummaries(ctx context.Context, orgID int64) ([]CheckSummary, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT c.id, c.name, c.config->>'url', c.config->>'method', c.enabled, c.interval_seconds,
+		       latest.agents_up, latest.agents_total, latest.last_at, coalesce(latest.last_error, ''),
+		       stats.uptime, stats.p95, stats.n
+		FROM checks c
+		LEFT JOIN LATERAL (
+			SELECT count(*) FILTER (WHERE l.ok) AS agents_up, count(*) AS agents_total,
+			       max(l.started_at) AS last_at,
+			       (array_agg(l.error ORDER BY l.started_at DESC) FILTER (WHERE NOT l.ok))[1] AS last_error
+			FROM (
+				SELECT DISTINCT ON (r.agent_id) r.ok, r.started_at, r.error
+				FROM results r
+				WHERE r.check_id = c.id AND r.started_at > now() - make_interval(secs => c.interval_seconds * 3)
+				ORDER BY r.agent_id, r.started_at DESC
+			) l
+		) latest ON true
+		LEFT JOIN LATERAL (
+			SELECT avg(r.ok::int) * 100 AS uptime,
+			       percentile_cont(0.95) WITHIN GROUP (ORDER BY r.total_ms) FILTER (WHERE r.ok) AS p95,
+			       count(*) AS n
+			FROM results r
+			WHERE r.check_id = c.id AND r.started_at > now() - interval '24 hours'
+		) stats ON true
+		WHERE c.org_id = $1
+		ORDER BY c.name, c.id`, orgID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []CheckSummary
+	for rows.Next() {
+		var cs CheckSummary
+		var up, total int64
+		if err := rows.Scan(&cs.ID, &cs.Name, &cs.URL, &cs.Method, &cs.Enabled, &cs.IntervalSeconds,
+			&up, &total, &cs.LastAt, &cs.LastError, &cs.Uptime24h, &cs.P95ms24h, &cs.Checks24h); err != nil {
+			return nil, err
+		}
+		cs.AgentsUp, cs.AgentsTotal = int(up), int(total)
+		cs.Status = status(cs.Enabled, cs.AgentsUp, cs.AgentsTotal)
+		out = append(out, cs)
+	}
+	return out, rows.Err()
+}
+
+func status(enabled bool, up, total int) string {
+	switch {
+	case !enabled:
+		return "paused"
+	case total == 0:
+		return "pending"
+	case up == total:
+		return "up"
+	case up == 0:
+		return "down"
+	default:
+		return "degraded"
+	}
+}

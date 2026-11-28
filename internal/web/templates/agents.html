@@ -1,0 +1,48 @@
+{{define "content"}}
+<div class="page-head"><h2>Agents</h2></div>
+
+{{with .Data.NewToken}}
+<article class="token-box">
+  <header><strong>Agent created: copy its token now</strong></header>
+  <p>This token is shown only once. Run the agent with it:</p>
+  <pre><code>SIGNAL_SERVER_URL={{$.Data.BaseURL}} \
+SIGNAL_AGENT_TOKEN={{.}} \
+signal-agent</code></pre>
+</article>
+{{end}}
+
+<div class="overflow-auto">
+<table class="striped">
+  <thead><tr><th>Name</th><th>Region</th><th>Scope</th><th>Status</th><th>Host</th><th>Version</th><th></th></tr></thead>
+  <tbody>
+  {{range .Data.Agents}}
+  <tr>
+    <td>{{.Name}}</td>
+    <td>{{if .Region}}{{.Region}}{{else}}–{{end}}</td>
+    <td>{{if .Shared}}<span class="badge paused">shared</span>{{else}}private{{end}}</td>
+    <td>{{if online .LastSeenAt}}<span class="badge up">online</span>{{else if .LastSeenAt}}<span class="badge down">offline</span>{{else}}<span class="badge pending">never seen</span>{{end}}
+      <br><span class="muted small">{{agop .LastSeenAt}}</span></td>
+    <td class="small mono">{{.Hostname}}</td>
+    <td class="small mono">{{.Version}}</td>
+    <td>{{if not .Shared}}
+      <form method="post" action="/agents/{{.ID}}/delete" class="inline" data-confirm="Delete agent {{.Name}}? It will stop being able to report results.">
+        <button type="submit" class="outline danger small-btn">Delete</button>
+      </form>{{end}}</td>
+  </tr>
+  {{else}}
+  <tr><td colspan="7" class="muted">No agents yet.</td></tr>
+  {{end}}
+  </tbody>
+</table>
+</div>
+
+<article>
+  <header><strong>Add a private agent</strong></header>
+  <p class="muted small">Private agents run only your checks and may target private networks if started with <code>SIGNAL_ALLOW_PRIVATE_TARGETS=true</code>. Shared agents are managed by the instance operator.</p>
+  <form method="post" action="/agents" class="grid">
+    <input name="name" placeholder="Name, e.g. fra-1" required maxlength="100" aria-label="Name">
+    <input name="region" placeholder="Region, e.g. eu-central" maxlength="50" aria-label="Region">
+    <button type="submit">Create agent</button>
+  </form>
+</article>
+{{end}}

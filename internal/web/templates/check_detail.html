@@ -1,0 +1,91 @@
+{{define "content"}}
+{{$c := .Data.Check}}
+<div class="page-head">
+  <div>
+    <h2><span class="badge {{.Data.Status}}">{{.Data.Status}}</span> {{$c.Name}}</h2>
+    <p class="muted mono small">{{$c.Config.Method}} {{$c.Config.URL}} · every {{$c.IntervalSeconds}}s · timeout {{$c.TimeoutMS}} ms</p>
+  </div>
+  <div class="actions">
+    <a href="/checks/{{$c.ID}}/edit" role="button" class="outline">Edit</a>
+    <form method="post" action="/checks/{{$c.ID}}/toggle" class="inline">
+      <button type="submit" class="outline secondary">{{if $c.Enabled}}Pause{{else}}Resume{{end}}</button>
+    </form>
+    <form method="post" action="/checks/{{$c.ID}}/delete" class="inline" data-confirm="Delete this check and all its results?">
+      <button type="submit" class="outline danger">Delete</button>
+    </form>
+  </div>
+</div>
+
+<nav class="ranges">
+  {{range .Data.Ranges}}<a href="?range={{.}}"{{if eq . $.Data.Range}} aria-current="page"{{end}}>{{.}}</a>{{end}}
+</nav>
+
+<article>
+  <header><strong>Response time</strong> <span class="muted small">· failed runs shown as red bars</span></header>
+  <div id="chart" class="chart" data-src="/checks/{{$c.ID}}/series.json?range={{.Data.Range}}"></div>
+</article>
+
+<article>
+  <header><strong>By agent</strong> <span class="muted small">· last {{.Data.Range}}</span></header>
+  {{if .Data.Stats}}
+  <div class="overflow-auto">
+  <table>
+    <thead><tr><th>Agent</th><th>Status</th><th>Uptime</th><th>p50</th><th>p95</th><th>DNS</th><th>Connect</th><th>TLS</th><th>TTFB</th><th>Runs</th></tr></thead>
+    <tbody>
+    {{range .Data.Stats}}
+    <tr>
+      <td>{{.AgentName}}{{if .AgentRegion}} <span class="muted small">{{.AgentRegion}}</span>{{end}}</td>
+      <td>{{if .LastOK}}<span class="badge up">up</span>{{else}}<span class="badge down">down</span>{{end}}</td>
+      <td>{{printf "%.2f" .Uptime}}%</td>
+      <td>{{ms .P50ms}}</td><td>{{ms .P95ms}}</td>
+      <td>{{ms .AvgDNSms}}</td><td>{{ms .AvgConnms}}</td><td>{{ms .AvgTLSms}}</td><td>{{ms .AvgTTFBms}}</td>
+      <td>{{.Count}}</td>
+    </tr>
+    {{end}}
+    </tbody>
+  </table>
+  </div>
+  {{else}}<p class="muted">No results in this period yet.</p>{{end}}
+  {{with .Data.TLSExpiresAt}}<p class="small {{if lt (daysUntil .) 14}}error{{else}}muted{{end}}">TLS certificate expires {{date .}} ({{daysUntil .}} days).</p>{{end}}
+</article>
+
+<article>
+  <header><strong>Recent runs</strong></header>
+  {{if .Data.Results}}
+  <div class="overflow-auto">
+  <table class="striped">
+    <thead><tr><th>Time</th><th>Agent</th><th>Result</th><th>Status</th><th>Total</th><th>Size</th></tr></thead>
+    <tbody>
+    {{range .Data.Results}}
+    <tr>
+      <td class="small" title="{{datetime .StartedAt}}">{{ago .StartedAt}}</td>
+      <td class="small">{{.AgentName}}</td>
+      <td>
+        {{if .OK}}<span class="badge up">ok</span>{{else}}<span class="badge down">fail</span>{{end}}
+        {{if or .Error .Assertions}}
+        <details class="result-details">
+          <summary class="small">{{if .Error}}{{.Error}}{{else}}{{len .Assertions}} assertions{{end}}</summary>
+          <p class="small mono">DNS {{ms .Timings.DNSMS}} · connect {{ms .Timings.ConnectMS}} · TLS {{ms .Timings.TLSMS}} · TTFB {{ms .Timings.TTFBMS}}</p>
+          {{if .Assertions}}
+          <ul class="assertions small">
+            {{range .Assertions}}
+            <li class="{{if .OK}}pass{{else}}fail{{end}}">{{if .OK}}✓{{else}}✗{{end}} <span class="mono">{{label .Source}}{{if .Path}} {{.Path}}{{end}} {{label .Op}} {{.Value}}</span>
+              {{if .Actual}}<span class="muted"> · actual: <span class="mono">{{.Actual}}</span></span>{{end}}
+              {{if and (not .OK) .Message}}<br><span class="error">{{.Message}}</span>{{end}}</li>
+            {{end}}
+          </ul>
+          {{end}}
+        </details>
+        {{end}}
+      </td>
+      <td>{{if .StatusCode}}{{.StatusCode}}{{else}}–{{end}}</td>
+      <td>{{ms .Timings.TotalMS}}</td>
+      <td class="small">{{bytes .BodySize}}</td>
+    </tr>
+    {{end}}
+    </tbody>
+  </table>
+  </div>
+  {{else}}<p class="muted">No runs yet. Agents pick up new checks within about 30 seconds.</p>{{end}}
+</article>
+{{end}}

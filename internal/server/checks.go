@@ -1,0 +1,576 @@
+package server
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/niklucky/signal/internal/check"
+	"github.com/niklucky/signal/internal/secret"
+	"github.com/niklucky/signal/internal/store"
+)
+
+func pathID(r *http.Request) (int64, bool) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	return id, err == nil && id > 0
+}
+
+// --- dashboard --------------------------------------------------------------
+
+type dashboardData struct {
+	Checks    []store.CheckSummary
+	HasAgents bool
+}
+
+func (s *Server) dashboardData(r *http.Request) (dashboardData, error) {
+	sess := sessionFrom(r.Context())
+	checks, err := s.store.ListCheckSummaries(r.Context(), sess.Org.ID)
+	if err != nil {
+		return dashboardData{}, err
+	}
+	agents, err := s.store.ListAgents(r.Context(), sess.Org.ID)
+	if err != nil {
+		return dashboardData{}, err
+	}
+	return dashboardData{Checks: checks, HasAgents: len(agents) > 0}, nil
+}
+
+func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
+	d, err := s.dashboardData(r)
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	s.render(w, r, http.StatusOK, "dashboard", "Checks", "checks", d)
+}
+
+func (s *Server) handleDashboardRows(w http.ResponseWriter, r *http.Request) {
+	d, err := s.dashboardData(r)
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	s.renderPartial(w, r, "dashboard", "rows", d)
+}
+
+// --- form -------------------------------------------------------------------
+
+type headerRow struct {
+	Name, Value string
+	Secret      bool
+	HasStored   bool // a secret value is stored and will be kept if left empty
+}
+
+type checkForm struct {
+	ID              int64
+	Name            string
+	Method          string
+	URL             string
+	IntervalSeconds int
+	TimeoutMS       int
+	FollowRedirects bool
+	Enabled         bool
+	Body            string
+	Headers         []headerRow
+	Assertions      []check.Assertion
+	Errors          []string
+}
+
+type formPage struct {
+	Form           checkForm
+	Methods        []string
+	SourceOpsJSON  string
+	MinInterval    int
+	MinTimeout     int
+	MaxTimeout     int
+	EmptyHeader    headerRow
+	EmptyAssertion check.Assertion
+}
+
+var sourceOpsJSON = func() string {
+	m := map[string][]string{}
+	for _, src := range check.Sources() {
+		m[src] = check.OpsFor(src)
+	}
+	b, _ := json.Marshal(m)
+	return string(b)
+}()
+
+func (s *Server) renderForm(w http.ResponseWriter, r *http.Request, status int, f checkForm) {
+	title := "New check"
+	if f.ID != 0 {
+		title = "Edit " + f.Name
+	}
+	s.render(w, r, status, "check_form", title, "checks", formPage{
+		Form: f, Methods: check.Methods(), SourceOpsJSON: sourceOpsJSON,
+		MinInterval: check.MinIntervalSeconds, MinTimeout: check.MinTimeoutMS, MaxTimeout: check.MaxTimeoutMS,
+		EmptyAssertion: check.Assertion{Source: check.SourceJSON, Op: check.OpExists},
+	})
+}
+
+func formFromCheck(c store.Check) checkForm {
+	f := checkForm{
+		ID: c.ID, Name: c.Name, Method: c.Config.Method, URL: c.Config.URL,
+		IntervalSeconds: c.IntervalSeconds, TimeoutMS: c.TimeoutMS,
+		FollowRedirects: c.Config.FollowRedirects, Enabled: c.Enabled, Body: c.Config.Body,
+		Assertions: c.Config.Assertions,
+	}
+	for _, h := range c.Config.Headers {
+		row := headerRow{Name: h.Name, Secret: h.Secret}
+		if h.Secret {
+			row.HasStored = true // never send secret values back to the browser
+		} else {
+			row.Value = h.Value
+		}
+		f.Headers = append(f.Headers, row)
+	}
+	return f
+}
+
+// parseCheckForm reads the posted form. existing is the stored check when
+// editing, used to keep secret header values the user left blank.
+func (s *Server) parseCheckForm(r *http.Request, existing *store.Check) (checkForm, store.Check, error) {
+	r.Body = http.MaxBytesReader(nil, r.Body, 512<<10)
+	if err := r.ParseForm(); err != nil {
+		return checkForm{}, store.Check{}, err
+	}
+	pf := r.PostForm
+	f := checkForm{
+		Name:            strings.TrimSpace(pf.Get("name")),
+		Method:          strings.ToUpper(strings.TrimSpace(pf.Get("method"))),
+		URL:             strings.TrimSpace(pf.Get("url")),
+		FollowRedirects: pf.Get("follow_redirects") == "1",
+		Enabled:         pf.Get("enabled") == "1",
+		Body:            pf.Get("body"),
+	}
+	var problems []string
+	var err error
+	if f.IntervalSeconds, err = strconv.Atoi(pf.Get("interval_seconds")); err != nil {
+		problems = append(problems, "interval must be a number")
+	}
+	if f.TimeoutMS, err = strconv.Atoi(pf.Get("timeout_ms")); err != nil {
+		problems = append(problems, "timeout must be a number")
+	}
+	if f.Name == "" {
+		problems = append(problems, "name is required")
+	} else if len(f.Name) > 200 {
+		problems = append(problems, "name is too long")
+	}
+
+	stored := map[string]string{} // lower(name) -> encrypted value
+	if existing != nil {
+		f.ID = existing.ID
+		for _, h := range existing.Config.Headers {
+			if h.Secret {
+				stored[strings.ToLower(h.Name)] = h.Value
+			}
+		}
+	}
+
+	names, values, secrets := pf["header_name"], pf["header_value"], pf["header_secret"]
+	var headers []check.Header
+	for i, name := range names {
+		name = strings.TrimSpace(name)
+		value := at(values, i)
+		isSecret := at(secrets, i) == "1"
+		if name == "" {
+			continue
+		}
+		row := headerRow{Name: name, Value: value, Secret: isSecret}
+		h := check.Header{Name: name, Value: value, Secret: isSecret}
+		if isSecret {
+			if value == "" {
+				enc, ok := stored[strings.ToLower(name)]
+				if !ok {
+					problems = append(problems, "secret header "+name+" needs a value")
+				}
+				h.Value = enc
+				row.HasStored = ok
+			} else if enc, err := s.box.Encrypt(value); err != nil {
+				return f, store.Check{}, err
+			} else {
+				h.Value = enc
+			}
+		}
+		f.Headers = append(f.Headers, row)
+		headers = append(headers, h)
+	}
+
+	sources, paths, ops, avals := pf["assert_source"], pf["assert_path"], pf["assert_op"], pf["assert_value"]
+	for i, src := range sources {
+		if src == "" {
+			continue
+		}
+		a := check.Assertion{
+			Source: src,
+			Path:   strings.TrimSpace(at(paths, i)),
+			Op:     at(ops, i),
+			Value:  at(avals, i),
+		}
+		if a.Source != check.SourceJSONSchema && a.Source != check.SourceBody {
+			a.Value = strings.TrimSpace(a.Value)
+		}
+		if a.Source != check.SourceHeader && a.Source != check.SourceJSON {
+			a.Path = ""
+		}
+		if a.Op == check.OpExists || a.Op == check.OpNotExists {
+			a.Value = ""
+		}
+		f.Assertions = append(f.Assertions, a)
+	}
+
+	c := store.Check{
+		ID: f.ID, Name: f.Name, Type: check.TypeHTTP, Enabled: f.Enabled,
+		IntervalSeconds: f.IntervalSeconds, TimeoutMS: f.TimeoutMS,
+		Config: check.HTTPConfig{
+			Method: f.Method, URL: f.URL, Headers: headers, Body: f.Body,
+			FollowRedirects: f.FollowRedirects, Assertions: f.Assertions,
+		},
+	}
+	spec := check.Spec{Type: c.Type, IntervalSeconds: c.IntervalSeconds, TimeoutMS: c.TimeoutMS, HTTP: &c.Config}
+	if err := spec.Validate(); err != nil {
+		var ve *check.ValidationError
+		if !errors.As(err, &ve) {
+			return f, c, err
+		}
+		problems = append(problems, ve.Problems...)
+	}
+	f.Errors = problems
+	return f, c, nil
+}
+
+func at(s []string, i int) string {
+	if i < len(s) {
+		return s[i]
+	}
+	return ""
+}
+
+// --- create / edit ----------------------------------------------------------
+
+func (s *Server) handleNewCheck(w http.ResponseWriter, r *http.Request) {
+	s.renderForm(w, r, http.StatusOK, checkForm{
+		Method: http.MethodGet, IntervalSeconds: 60, TimeoutMS: 10_000, FollowRedirects: true, Enabled: true,
+		Assertions: []check.Assertion{{Source: check.SourceStatusCode, Op: check.OpIn, Value: "200-299"}},
+	})
+}
+
+func (s *Server) handleCreateCheck(w http.ResponseWriter, r *http.Request) {
+	sess := sessionFrom(r.Context())
+	f, c, err := s.parseCheckForm(r, nil)
+	if err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	if len(f.Errors) > 0 {
+		s.renderForm(w, r, http.StatusUnprocessableEntity, f)
+		return
+	}
+	c.OrgID = sess.Org.ID
+	created, err := s.store.CreateCheck(r.Context(), c)
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	s.setFlash(w, "Check created. Agents will pick it up within about 30 seconds.")
+	http.Redirect(w, r, "/checks/"+strconv.FormatInt(created.ID, 10), http.StatusSeeOther)
+}
+
+func (s *Server) handleEditCheck(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(r)
+	if !ok {
+		s.notFound(w, r)
+		return
+	}
+	c, err := s.store.GetCheck(r.Context(), sessionFrom(r.Context()).Org.ID, id)
+	if err != nil {
+		s.storeErr(w, r, err)
+		return
+	}
+	s.renderForm(w, r, http.StatusOK, formFromCheck(c))
+}
+
+func (s *Server) handleUpdateCheck(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(r)
+	if !ok {
+		s.notFound(w, r)
+		return
+	}
+	sess := sessionFrom(r.Context())
+	existing, err := s.store.GetCheck(r.Context(), sess.Org.ID, id)
+	if err != nil {
+		s.storeErr(w, r, err)
+		return
+	}
+	f, c, err := s.parseCheckForm(r, &existing)
+	if err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	if len(f.Errors) > 0 {
+		s.renderForm(w, r, http.StatusUnprocessableEntity, f)
+		return
+	}
+	c.OrgID = sess.Org.ID
+	if err := s.store.UpdateCheck(r.Context(), c); err != nil {
+		s.storeErr(w, r, err)
+		return
+	}
+	s.setFlash(w, "Check saved.")
+	http.Redirect(w, r, "/checks/"+strconv.FormatInt(id, 10), http.StatusSeeOther)
+}
+
+func (s *Server) handleToggleCheck(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(r)
+	if !ok {
+		s.notFound(w, r)
+		return
+	}
+	orgID := sessionFrom(r.Context()).Org.ID
+	c, err := s.store.GetCheck(r.Context(), orgID, id)
+	if err != nil {
+		s.storeErr(w, r, err)
+		return
+	}
+	if err := s.store.SetCheckEnabled(r.Context(), orgID, id, !c.Enabled); err != nil {
+		s.storeErr(w, r, err)
+		return
+	}
+	http.Redirect(w, r, "/checks/"+strconv.FormatInt(id, 10), http.StatusSeeOther)
+}
+
+func (s *Server) handleDeleteCheck(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(r)
+	if !ok {
+		s.notFound(w, r)
+		return
+	}
+	if err := s.store.DeleteCheck(r.Context(), sessionFrom(r.Context()).Org.ID, id); err != nil {
+		s.storeErr(w, r, err)
+		return
+	}
+	s.setFlash(w, "Check deleted.")
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+// --- detail -----------------------------------------------------------------
+
+var ranges = map[string]time.Duration{"1h": time.Hour, "24h": 24 * time.Hour, "7d": 7 * 24 * time.Hour, "30d": 30 * 24 * time.Hour}
+var rangeOrder = []string{"1h", "24h", "7d", "30d"}
+
+func parseRange(r *http.Request) (string, time.Duration) {
+	key := r.URL.Query().Get("range")
+	if d, ok := ranges[key]; ok {
+		return key, d
+	}
+	return "24h", ranges["24h"]
+}
+
+type detailData struct {
+	Check        store.Check
+	Status       string
+	Range        string
+	Ranges       []string
+	Stats        []store.AgentStats
+	Results      []store.StoredResult
+	TLSExpiresAt *time.Time
+}
+
+func (s *Server) handleCheckDetail(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(r)
+	if !ok {
+		s.notFound(w, r)
+		return
+	}
+	ctx := r.Context()
+	orgID := sessionFrom(ctx).Org.ID
+	c, err := s.store.GetCheck(ctx, orgID, id)
+	if err != nil {
+		s.storeErr(w, r, err)
+		return
+	}
+	rangeKey, dur := parseRange(r)
+	stats, err := s.store.CheckStats(ctx, orgID, id, time.Now().Add(-dur))
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	results, err := s.store.RecentResults(ctx, orgID, id, 50)
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	d := detailData{Check: c, Range: rangeKey, Ranges: rangeOrder, Stats: stats, Results: results}
+	for _, res := range results {
+		if res.TLSExpiresAt != nil {
+			d.TLSExpiresAt = res.TLSExpiresAt
+			break
+		}
+	}
+	d.Status = detailStatus(c, results)
+	s.render(w, r, http.StatusOK, "check_detail", c.Name, "checks", d)
+}
+
+// detailStatus derives status from each agent's latest recent result.
+func detailStatus(c store.Check, results []store.StoredResult) string {
+	if !c.Enabled {
+		return "paused"
+	}
+	cutoff := time.Now().Add(-3 * time.Duration(c.IntervalSeconds) * time.Second)
+	seen := map[int64]bool{}
+	up, total := 0, 0
+	for _, r := range results { // newest first
+		if seen[r.AgentID] || r.StartedAt.Before(cutoff) {
+			continue
+		}
+		seen[r.AgentID] = true
+		total++
+		if r.OK {
+			up++
+		}
+	}
+	switch {
+	case total == 0:
+		return "pending"
+	case up == total:
+		return "up"
+	case up == 0:
+		return "down"
+	}
+	return "degraded"
+}
+
+type seriesJSON struct {
+	X           []int64      `json:"x"`
+	Series      []seriesLine `json:"series"`
+	Failures    []*int       `json:"failures"`
+	MaxFailures int          `json:"max_failures"`
+}
+
+type seriesLine struct {
+	Label string     `json:"label"`
+	Data  []*float64 `json:"data"`
+}
+
+// handleCheckSeries returns response times bucketed per agent, aligned on a
+// common time axis for uPlot. Bucket size keeps the chart near 600 points.
+func (s *Server) handleCheckSeries(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(r)
+	if !ok {
+		s.notFound(w, r)
+		return
+	}
+	ctx := r.Context()
+	orgID := sessionFrom(ctx).Org.ID
+	c, err := s.store.GetCheck(ctx, orgID, id)
+	if err != nil {
+		s.storeErr(w, r, err)
+		return
+	}
+	_, dur := parseRange(r)
+	since := time.Now().Add(-dur)
+	points, err := s.store.Series(ctx, orgID, id, since)
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	agents, err := s.store.ListAgents(ctx, orgID)
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	json.NewEncoder(w).Encode(bucketSeries(points, agents, int64(c.IntervalSeconds), dur))
+}
+
+func bucketSeries(points []store.SeriesPoint, agents []store.Agent, intervalSec int64, dur time.Duration) seriesJSON {
+	bucket := max(intervalSec, int64(dur.Seconds())/600)
+	names := map[int64]string{}
+	for _, a := range agents {
+		names[a.ID] = a.Name
+		if a.Region != "" {
+			names[a.ID] += " (" + a.Region + ")"
+		}
+	}
+	type acc struct {
+		sum float64
+		n   int
+	}
+	sums := map[int64]map[int64]*acc{} // agent -> bucket -> acc
+	fails := map[int64]int{}
+	buckets := map[int64]bool{}
+	for _, p := range points {
+		b := p.StartedAt.Unix() / bucket * bucket
+		buckets[b] = true
+		if !p.OK {
+			fails[b]++
+			continue
+		}
+		if sums[p.AgentID] == nil {
+			sums[p.AgentID] = map[int64]*acc{}
+		}
+		a := sums[p.AgentID][b]
+		if a == nil {
+			a = &acc{}
+			sums[p.AgentID][b] = a
+		}
+		a.sum += p.TotalMS
+		a.n++
+	}
+	out := seriesJSON{X: make([]int64, 0, len(buckets)), Series: []seriesLine{}}
+	for b := range buckets {
+		out.X = append(out.X, b)
+	}
+	slices.Sort(out.X)
+
+	agentIDs := make([]int64, 0, len(sums))
+	for id := range sums {
+		agentIDs = append(agentIDs, id)
+	}
+	sort.Slice(agentIDs, func(i, j int) bool { return names[agentIDs[i]] < names[agentIDs[j]] })
+	for _, id := range agentIDs {
+		label := names[id]
+		if label == "" {
+			label = "agent " + strconv.FormatInt(id, 10)
+		}
+		line := seriesLine{Label: label, Data: make([]*float64, len(out.X))}
+		for i, b := range out.X {
+			if a := sums[id][b]; a != nil {
+				v := a.sum / float64(a.n)
+				line.Data[i] = &v
+			}
+		}
+		out.Series = append(out.Series, line)
+	}
+	out.Failures = make([]*int, len(out.X))
+	for i, b := range out.X {
+		if n := fails[b]; n > 0 {
+			out.Failures[i] = &n
+			out.MaxFailures = max(out.MaxFailures, n)
+		}
+	}
+	return out
+}
+
+// decryptHeaders returns a copy of cfg with secret header values decrypted.
+func (s *Server) decryptHeaders(cfg check.HTTPConfig) (check.HTTPConfig, error) {
+	out := cfg
+	out.Headers = make([]check.Header, len(cfg.Headers))
+	for i, h := range cfg.Headers {
+		if h.Secret && secret.IsEncrypted(h.Value) {
+			v, err := s.box.Decrypt(h.Value)
+			if err != nil {
+				return cfg, err
+			}
+			h.Value = v
+		}
+		out.Headers[i] = h
+	}
+	return out, nil
+}

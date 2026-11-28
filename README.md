@@ -1,183 +1,91 @@
 # Signal
 
-A lightweight Go service that receives Grafana webhook alerts and relays them
-via Telegram and Matrix. It now also includes a simple web UI for managing
-hosts, messaging settings, and your account.
+Small, self-hostable uptime and API monitoring with distributed agents.
 
-## Quick start
+- **API checks**: custom method, headers (secret ones encrypted at rest), body, timeouts and assertions on status code, response time, headers, body, [gjson](https://github.com/tidwall/gjson/blob/master/SYNTAX.md) JSON paths and JSON Schema.
+- **Agents in any region**: a single static binary that only makes outbound HTTPS requests. Each run records DNS, connect, TLS, TTFB and total time.
+- **Multi-account**: every check belongs to an org. Shared agents run checks for everyone. Private agents run only their owner's checks.
+- **Small footprint**: Go and Postgres. A server-rendered UI with htmx and uPlot, embedded in the binary.
 
-1. Copy the example config and fill in your credentials:
+> Status: early (milestone 1). Browser checks, alerting and agent enrollment are next. See [Roadmap](#roadmap).
 
-   ```bash
-   cp config.yaml.example config.yaml
-   ```
+## Architecture
 
-2. Start Postgres (for example with Docker):
+```
+ signal-agent (eu) ─┐  outbound only: poll checks, post results
+ signal-agent (us) ─┼────────────►  signal-server  ──►  Postgres
+ signal-agent (sa) ─┘               (UI + agent API)
+```
 
-   ```bash
-   docker run -d --name signal-db \
-     -e POSTGRES_USER=signal \
-     -e POSTGRES_PASSWORD=signal \
-     -e POSTGRES_DB=signal \
-     -p 5432:5432 \
-     postgres:17-alpine
-   ```
+- `cmd/server`: control plane (web UI, agent API, retention jobs, admin CLI).
+- `cmd/agent`: polls `GET /api/agent/v1/checks` every 30s (with ETag), runs checks on their own schedule with jitter, and posts results in batches to `POST /api/agent/v1/results`. Results are buffered in memory while the server is unreachable.
+- `internal/check`: check spec, runner and assertions. The agent runs checks with this package and the server validates them with it.
 
-3. Build the UI assets and the server:
+## Quick start (local)
 
-   ```bash
-   make build
-   ```
+Requires Go 1.26+ and Docker.
 
-   This downloads `templ` and `tailwindcss` into `bin/`, generates Go code from
-   `*.templ` files, builds `web/static/css/main.css`, and compiles the `signal`
-   binary.
+```sh
+make dev-db                      # Postgres on 127.0.0.1:5544
+cp .env.example .env
+# set SIGNAL_SECRET_KEY=$(openssl rand -base64 32), SIGNAL_LISTEN=127.0.0.1:8080
+make build
 
-4. Run the server:
+./bin/signal-server useradd -email you@example.com -org "My org"   # prompts for password
+./bin/signal-server agent add -name local -region local             # prints a token (shared agent)
+make run-server
 
-   ```bash
-   ./signal -config config.yaml
-   ```
+# in another terminal
+SIGNAL_AGENT_TOKEN=sig_agent_... make run-agent
+```
 
-5. Open the UI at `http://localhost:8080` and sign in with the default user
-   (`default@signal.local`). You will be asked to set a password on first login.
+Open http://127.0.0.1:8080, sign in and create a check. Agents pick up changes within 30 seconds.
 
-6. Point Grafana webhook notifications to:
-
-   ```
-   http://<host>:8080/webhooks/grafana
-   ```
+By default agents **refuse to connect to private, loopback and link-local addresses** (including cloud metadata at 169.254.169.254). That protects hosts running shared agents from SSRF. To monitor internal services, start a *private* agent with `SIGNAL_ALLOW_PRIVATE_TARGETS=true`.
 
 ## Configuration
 
-| Section     | Field          | Description                         |
-|-------------|----------------|-------------------------------------|
-| `server`    | `address`      | HTTP listen address                 |
-| `database`  | `url`          | Postgres connection URL             |
-| `scheduler` | `hosts_file`   | Path to the hosts YAML file         |
-| `telegram`  | `enabled`      | Enable Telegram relay               |
-| `telegram` | `bot_token`    | Telegram bot token                  |
-| `telegram` | `chat_id`      | Target Telegram chat ID             |
-| `telegram` | `proxy_url`    | Optional Telegram API proxy host    |
-| `matrix`   | `enabled`      | Enable Matrix relay                 |
-| `matrix`   | `homeserver`   | Matrix homeserver URL               |
-| `matrix`   | `user_id`      | Bot user ID                         |
-| `matrix`   | `access_token` | Bot access token                    |
-| `matrix`   | `room_id`      | Target room ID                      |
+Server:
 
-## Web UI
+| Variable | Default | |
+|---|---|---|
+| `SIGNAL_DATABASE_URL` | – | Postgres URL (required) |
+| `SIGNAL_SECRET_KEY` | – | base64 32-byte key encrypting secret headers (required). Back it up. |
+| `SIGNAL_LISTEN` | `:8080` | |
+| `SIGNAL_BASE_URL` | `http://localhost:8080` | public URL |
+| `SIGNAL_COOKIE_SECURE` | `true` | set `false` only for plain-HTTP local dev |
+| `SIGNAL_TRUST_PROXY` | `false` | use `X-Forwarded-For` (behind a reverse proxy) |
+| `SIGNAL_RETENTION_DAYS` | `30` | |
+| `SIGNAL_LOG_LEVEL` | `info` | |
 
-The web UI is built with [templ](https://templ.guide/) (typed Go templates),
-[Tailwind CSS](https://tailwindcss.com/), and [htmx](https://htmx.org/). Static
-assets are served from `web/static/`; `templ` components are compiled into the
-binary.
+Agent:
 
-Useful commands:
+| Variable | Default | |
+|---|---|---|
+| `SIGNAL_SERVER_URL` | – | required |
+| `SIGNAL_AGENT_TOKEN` | – | required |
+| `SIGNAL_ALLOW_PRIVATE_TARGETS` | `false` | keep `false` on shared agents |
+| `SIGNAL_CONCURRENCY` | `32` | max concurrent checks |
 
-```bash
-make deps       # install templ and tailwindcss CLIs
-make templ      # generate Go code from *.templ files
-make css        # build web/static/css/main.css
-make build      # generate assets and compile the binary
-make dev        # build assets and run the server
+## Development
+
+```sh
+make test      # unit tests
+make test-db   # unit + Postgres integration tests (uses the dev database's signal_test DB)
+make lint
 ```
 
-For production, set `SESSION_SECRET` to a strong random value:
+## Deployment
 
-```bash
-SESSION_SECRET=$(openssl rand -hex 32) ./signal -config config.yaml
-```
+See [deploy/README.md](deploy/README.md). CI builds multi-arch images to `ghcr.io/niklucky/signal-server` and `ghcr.io/niklucky/signal-agent`. Deploys are a manual, environment-protected workflow.
 
-Screens:
+## Roadmap
 
-- `/` — home with sign-in link
-- `/login` — sign in
-- `/dashboard` — response-time charts and host status
-- `/hosts` — list, add, edit, and delete monitored hosts
-- `/messaging` — edit Telegram/Matrix config (writes `config.yaml`; restart required)
-- `/profile` — change email and password
+1. ~~**M1**: HTTP/API checks, assertions, single/multi agent, UI, auth.~~
+2. **M2**: agent enrollment and install script (systemd), region selection per check, rollups and latency-by-region charts.
+3. **M3**: browser checks with headless Chromium: JS errors, failed XHR/fetch, broken resources, DOM assertions, blank-page detection, Web Vitals, screenshot/HAR on failure.
+4. **M4**: invites and account management, alerting (Telegram, webhooks) with multi-region failure confirmation.
 
-## What it does
+## License
 
-## Host scheduler
-
-Signal can also periodically check HTTP endpoints configured in `hosts.yml` (path is set via `scheduler.hosts_file`, default: `hosts.yml`).
-
-Example `hosts.yml`:
-
-```yaml
-hosts:
-  - name: "example-api"
-    method: "GET"
-    url: "https://example.com/health"
-    headers:
-      Authorization: "Bearer token"
-    timeout: 10
-    interval: 60
-    resend_interval: 300
-
-  - name: "example-login"
-    method: "POST"
-    url: "https://example.com/api/login"
-    headers:
-      Content-Type: "application/json"
-    body: '{"username":"test","password":"test"}'
-    timeout: 15
-    interval: 120
-    resend_interval: 600
-```
-
-Host fields:
-
-| Field             | Description                                            |
-|-------------------|--------------------------------------------------------|
-| `name`            | Display name for logs and alerts                       |
-| `method`          | HTTP method; defaults to `GET`                         |
-| `url`             | Full URL to request                                    |
-| `headers`         | Optional request headers                               |
-| `body`            | Optional JSON request body                             |
-| `timeout`         | Request timeout in seconds; defaults to `10`           |
-| `interval`        | Seconds between checks                                 |
-| `resend_interval` | Seconds before re-sending an alert while still failing |
-
-When a check returns a non-`200` status or fails to connect, Signal sends an alert via Telegram and/or Matrix. The alert is re-sent only after `resend_interval` while the host keeps failing. Once the host returns `200`, a recovery message is sent.
-
-Every check result is stored in the configured Postgres database in the `events` table.
-
-On each incoming Grafana webhook:
-
-- Parses the Grafana alert JSON.
-- Renders a short, readable message from the first alert.
-- Sends the message to Telegram (HTML formatting) and/or Matrix (Markdown).
-
-### Example rendered message
-
-```text
-🔥 [FIRING:1] CPU is high load
-
-Status: firing
-Instance: node_exporter:9100
-Values:
-  A = 4.17
-  C = 1
-
-Summary:
-High CPU load on node_exporter:9100
-
-Since: 2026-06-22T15:13:30Z
-
-View in Grafana
-Silence alert
-```
-
-When `status` is `resolved`, the emoji becomes ✅.
-
-## Debugging
-
-Set `LOG_LEVEL=debug` to print the full Grafana JSON payload to the console:
-
-```bash
-LOG_LEVEL=debug go run ./cmd/server -config config.yaml
-```
-
-Supported levels: `debug`, `info`, `warn`, `error`. Default is `info`.
+MIT

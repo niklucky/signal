@@ -1,0 +1,212 @@
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/niklucky/signal/internal/check"
+)
+
+// InsertResults stores results reported by an agent. Results for checks the
+// agent may not run are silently dropped and not counted.
+func (s *Store) InsertResults(ctx context.Context, a Agent, results []check.Result) (int, error) {
+	if len(results) == 0 {
+		return 0, nil
+	}
+	allowed := map[int64]bool{}
+	rows, err := s.pool.Query(ctx, `SELECT id FROM checks WHERE $1::bigint IS NULL OR org_id = $1`, a.OrgID)
+	if err != nil {
+		return 0, err
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[int64])
+	if err != nil {
+		return 0, err
+	}
+	for _, id := range ids {
+		allowed[id] = true
+	}
+
+	batch := &pgx.Batch{}
+	for _, r := range results {
+		if !allowed[r.CheckID] {
+			continue
+		}
+		var assertions []byte
+		if len(r.Assertions) > 0 {
+			if assertions, err = json.Marshal(r.Assertions); err != nil {
+				return 0, err
+			}
+		}
+		batch.Queue(`INSERT INTO results
+			(check_id, agent_id, started_at, ok, status_code, error, total_ms, dns_ms, connect_ms, tls_ms, ttfb_ms, body_size, tls_expires_at, assertions)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
+			r.CheckID, a.ID, r.StartedAt, r.OK, r.StatusCode, r.Error,
+			r.Timings.TotalMS, r.Timings.DNSMS, r.Timings.ConnectMS, r.Timings.TLSMS, r.Timings.TTFBMS,
+			r.BodySize, r.TLSExpiresAt, assertions)
+	}
+	if batch.Len() == 0 {
+		return 0, nil
+	}
+	n := batch.Len()
+	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		return tx.SendBatch(ctx, batch).Close()
+	})
+	if err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+// StoredResult is a result row with its agent.
+type StoredResult struct {
+	ID           int64
+	AgentID      int64
+	AgentName    string
+	AgentRegion  string
+	StartedAt    time.Time
+	OK           bool
+	StatusCode   int
+	Error        string
+	Timings      check.Timings
+	BodySize     int64
+	TLSExpiresAt *time.Time
+	Assertions   []check.AssertionResult
+}
+
+// RecentResults returns the newest results for a check, newest first.
+func (s *Store) RecentResults(ctx context.Context, orgID, checkID int64, limit int) ([]StoredResult, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT r.id, r.agent_id, a.name, a.region, r.started_at, r.ok, r.status_code, r.error,
+		       r.total_ms, r.dns_ms, r.connect_ms, r.tls_ms, r.ttfb_ms, r.body_size, r.tls_expires_at, r.assertions
+		FROM results r
+		JOIN checks c ON c.id = r.check_id
+		JOIN agents a ON a.id = r.agent_id
+		WHERE r.check_id = $1 AND c.org_id = $2
+		ORDER BY r.started_at DESC
+		LIMIT $3`, checkID, orgID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []StoredResult
+	for rows.Next() {
+		var r StoredResult
+		var t [5]float32
+		var assertions []byte
+		if err := rows.Scan(&r.ID, &r.AgentID, &r.AgentName, &r.AgentRegion, &r.StartedAt, &r.OK, &r.StatusCode, &r.Error,
+			&t[0], &t[1], &t[2], &t[3], &t[4], &r.BodySize, &r.TLSExpiresAt, &assertions); err != nil {
+			return nil, err
+		}
+		r.Timings = check.Timings{TotalMS: float64(t[0]), DNSMS: float64(t[1]), ConnectMS: float64(t[2]), TLSMS: float64(t[3]), TTFBMS: float64(t[4])}
+		if len(assertions) > 0 {
+			if err := json.Unmarshal(assertions, &r.Assertions); err != nil {
+				return nil, err
+			}
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// SeriesPoint is one result reduced for charting.
+type SeriesPoint struct {
+	AgentID   int64
+	StartedAt time.Time
+	OK        bool
+	TotalMS   float64
+}
+
+// Series returns results since a time for charting, oldest first.
+func (s *Store) Series(ctx context.Context, orgID, checkID int64, since time.Time) ([]SeriesPoint, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT r.agent_id, r.started_at, r.ok, r.total_ms
+		FROM results r JOIN checks c ON c.id = r.check_id
+		WHERE r.check_id = $1 AND c.org_id = $2 AND r.started_at > $3
+		ORDER BY r.started_at`, checkID, orgID, since)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []SeriesPoint
+	for rows.Next() {
+		var p SeriesPoint
+		var total float32
+		if err := rows.Scan(&p.AgentID, &p.StartedAt, &p.OK, &total); err != nil {
+			return nil, err
+		}
+		p.TotalMS = float64(total)
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// AgentStats aggregates one agent's results for a check over a window.
+type AgentStats struct {
+	AgentID     int64
+	AgentName   string
+	AgentRegion string
+	Count       int64
+	Uptime      float64
+	P50ms       float64
+	P95ms       float64
+	AvgDNSms    float64
+	AvgConnms   float64
+	AvgTLSms    float64
+	AvgTTFBms   float64
+	LastOK      bool
+	LastAt      time.Time
+}
+
+// CheckStats returns per-agent statistics for a check since a time.
+func (s *Store) CheckStats(ctx context.Context, orgID, checkID int64, since time.Time) ([]AgentStats, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT a.id, a.name, a.region, count(*),
+		       avg(r.ok::int) * 100,
+		       coalesce(percentile_cont(0.5) WITHIN GROUP (ORDER BY r.total_ms) FILTER (WHERE r.ok), 0),
+		       coalesce(percentile_cont(0.95) WITHIN GROUP (ORDER BY r.total_ms) FILTER (WHERE r.ok), 0),
+		       coalesce(avg(r.dns_ms) FILTER (WHERE r.ok), 0),
+		       coalesce(avg(r.connect_ms) FILTER (WHERE r.ok), 0),
+		       coalesce(avg(r.tls_ms) FILTER (WHERE r.ok), 0),
+		       coalesce(avg(r.ttfb_ms) FILTER (WHERE r.ok), 0),
+		       (array_agg(r.ok ORDER BY r.started_at DESC))[1],
+		       max(r.started_at)
+		FROM results r
+		JOIN checks c ON c.id = r.check_id
+		JOIN agents a ON a.id = r.agent_id
+		WHERE r.check_id = $1 AND c.org_id = $2 AND r.started_at > $3
+		GROUP BY a.id, a.name, a.region
+		ORDER BY a.region, a.name`, checkID, orgID, since)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []AgentStats
+	for rows.Next() {
+		var st AgentStats
+		if err := rows.Scan(&st.AgentID, &st.AgentName, &st.AgentRegion, &st.Count, &st.Uptime, &st.P50ms, &st.P95ms,
+			&st.AvgDNSms, &st.AvgConnms, &st.AvgTLSms, &st.AvgTTFBms, &st.LastOK, &st.LastAt); err != nil {
+			return nil, err
+		}
+		out = append(out, st)
+	}
+	return out, rows.Err()
+}
+
+// DeleteResultsBefore removes old results in batches to keep locks short.
+func (s *Store) DeleteResultsBefore(ctx context.Context, before time.Time) (int64, error) {
+	var total int64
+	for {
+		tag, err := s.pool.Exec(ctx, `
+			DELETE FROM results WHERE id IN (
+				SELECT id FROM results WHERE started_at < $1 LIMIT 10000)`, before)
+		if err != nil {
+			return total, err
+		}
+		total += tag.RowsAffected()
+		if tag.RowsAffected() < 10000 {
+			return total, nil
+		}
+	}
+}

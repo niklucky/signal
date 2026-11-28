@@ -1,0 +1,41 @@
+// Package testdb provides a fresh, migrated database for integration tests.
+package testdb
+
+import (
+	"context"
+	"os"
+	"testing"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/niklucky/signal/internal/store"
+)
+
+// Open returns a store on an empty, migrated schema. Tests are skipped unless
+// SIGNAL_TEST_DATABASE_URL is set. The database is wiped: never point it at
+// real data.
+func Open(t *testing.T) *store.Store {
+	t.Helper()
+	url := os.Getenv("SIGNAL_TEST_DATABASE_URL")
+	if url == "" {
+		t.Skip("SIGNAL_TEST_DATABASE_URL not set")
+	}
+	ctx := context.Background()
+	conn, err := pgx.Connect(ctx, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec(ctx, `DROP SCHEMA public CASCADE; CREATE SCHEMA public;`); err != nil {
+		t.Fatal(err)
+	}
+	conn.Close(ctx)
+	st, err := store.Open(ctx, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(st.Close)
+	return st
+}

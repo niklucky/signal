@@ -1,0 +1,334 @@
+// Package agent runs checks assigned by the server and reports results.
+//
+// The agent only makes outbound requests: it polls the server for its checks,
+// schedules them locally and posts results in batches, buffering in memory
+// while the server is unreachable.
+package agent
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"math/rand/v2"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/niklucky/signal/internal/check"
+)
+
+// Config configures an agent.
+type Config struct {
+	ServerURL    string
+	Token        string
+	AllowPrivate bool
+	Version      string
+	Hostname     string
+	// Concurrency caps simultaneously running checks.
+	Concurrency int
+}
+
+// Tunables (variables so tests can shorten them).
+var (
+	defaultPollInterval = 30 * time.Second
+	flushInterval       = 5 * time.Second
+	flushSize           = 200
+	maxBuffered         = 10_000
+	maxPerPost          = 1000
+	// initialDelay spreads check start times across their interval.
+	initialDelay = func(interval time.Duration) time.Duration { return rand.N(interval) }
+)
+
+// Agent executes checks.
+type Agent struct {
+	cfg     Config
+	base    *url.URL
+	client  *http.Client
+	runOpts check.RunOptions
+	sem     chan struct{}
+	results chan check.Result
+
+	etag      string
+	pollEvery time.Duration
+
+	mu   sync.Mutex
+	jobs map[int64]*job
+	wg   sync.WaitGroup
+}
+
+type job struct {
+	key    string // serialized spec, to detect changes
+	cancel context.CancelFunc
+}
+
+// New validates the config and builds an agent.
+func New(cfg Config) (*Agent, error) {
+	if cfg.Token == "" {
+		return nil, errors.New("agent token is required (SIGNAL_AGENT_TOKEN)")
+	}
+	u, err := url.Parse(strings.TrimRight(cfg.ServerURL, "/"))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return nil, fmt.Errorf("invalid server URL %q (SIGNAL_SERVER_URL)", cfg.ServerURL)
+	}
+	if u.Scheme == "http" {
+		slog.Warn("server URL uses plain HTTP; the agent token and secret headers travel unencrypted", "url", u.String())
+	}
+	if cfg.Concurrency <= 0 {
+		cfg.Concurrency = 32
+	}
+	ua := "signal-agent/" + cfg.Version + " (+https://github.com/niklucky/signal)"
+	return &Agent{
+		cfg:       cfg,
+		base:      u,
+		client:    &http.Client{Timeout: 30 * time.Second},
+		runOpts:   check.RunOptions{AllowPrivate: cfg.AllowPrivate, UserAgent: ua},
+		sem:       make(chan struct{}, cfg.Concurrency),
+		results:   make(chan check.Result, 1000),
+		pollEvery: defaultPollInterval,
+		jobs:      map[int64]*job{},
+	}, nil
+}
+
+// Run polls and executes checks until ctx is cancelled, then flushes pending
+// results and returns.
+func (a *Agent) Run(ctx context.Context) error {
+	senderDone := make(chan struct{})
+	go func() {
+		defer close(senderDone)
+		a.sender()
+	}()
+
+	slog.Info("agent started", "server", a.base.String(), "allow_private_targets", a.cfg.AllowPrivate)
+	backoff := time.Duration(0)
+	for {
+		if err := a.poll(ctx); err != nil {
+			if ctx.Err() != nil {
+				break
+			}
+			backoff = min(max(backoff*2, 5*time.Second), 5*time.Minute)
+			slog.Error("fetching checks failed; running last known checks", "err", err, "retry_in", backoff)
+		} else {
+			backoff = 0
+		}
+		wait := a.pollEvery
+		if backoff > 0 {
+			wait = backoff
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(wait):
+			continue
+		}
+		break
+	}
+
+	slog.Info("agent stopping")
+	a.mu.Lock()
+	for id, j := range a.jobs {
+		j.cancel()
+		delete(a.jobs, id)
+	}
+	a.mu.Unlock()
+	a.wg.Wait()
+	close(a.results)
+	<-senderDone
+	return nil
+}
+
+func (a *Agent) newRequest(ctx context.Context, method, path string, body io.Reader) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, method, a.base.String()+path, body)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+a.cfg.Token)
+	req.Header.Set("User-Agent", a.runOpts.UserAgent)
+	req.Header.Set("X-Signal-Agent-Version", a.cfg.Version)
+	req.Header.Set("X-Signal-Agent-Hostname", a.cfg.Hostname)
+	return req, nil
+}
+
+type checksResponse struct {
+	PollIntervalSeconds int          `json:"poll_interval_seconds"`
+	Checks              []check.Spec `json:"checks"`
+}
+
+func (a *Agent) poll(ctx context.Context) error {
+	req, err := a.newRequest(ctx, http.MethodGet, "/api/agent/v1/checks", nil)
+	if err != nil {
+		return err
+	}
+	if a.etag != "" {
+		req.Header.Set("If-None-Match", a.etag)
+	}
+	resp, err := a.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusNotModified:
+		return nil
+	case http.StatusOK:
+	case http.StatusUnauthorized:
+		return errors.New("server rejected the agent token (deleted agent or wrong SIGNAL_AGENT_TOKEN?)")
+	default:
+		return fmt.Errorf("server returned %s", resp.Status)
+	}
+	var cr checksResponse
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 16<<20)).Decode(&cr); err != nil {
+		return fmt.Errorf("decoding checks: %w", err)
+	}
+	if cr.PollIntervalSeconds > 0 {
+		a.pollEvery = time.Duration(min(max(cr.PollIntervalSeconds, 10), 300)) * time.Second
+	}
+	a.reconcile(ctx, cr.Checks)
+	a.etag = resp.Header.Get("ETag")
+	return nil
+}
+
+// reconcile starts, restarts and stops jobs to match the assigned specs.
+func (a *Agent) reconcile(ctx context.Context, specs []check.Spec) {
+	want := map[int64]check.Spec{}
+	keys := map[int64]string{}
+	for _, s := range specs {
+		if err := s.Validate(); err != nil {
+			slog.Warn("ignoring invalid check", "check_id", s.ID, "err", err)
+			continue
+		}
+		b, _ := json.Marshal(s)
+		want[s.ID] = s
+		keys[s.ID] = string(b)
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	started, stopped := 0, 0
+	for id, j := range a.jobs {
+		if keys[id] != j.key {
+			j.cancel()
+			delete(a.jobs, id)
+			stopped++
+		}
+	}
+	for id, s := range want {
+		if _, ok := a.jobs[id]; ok {
+			continue
+		}
+		jctx, cancel := context.WithCancel(ctx)
+		a.jobs[id] = &job{key: keys[id], cancel: cancel}
+		a.wg.Add(1)
+		go a.runJob(jctx, s)
+		started++
+	}
+	if started > 0 || stopped > 0 {
+		slog.Info("checks updated", "running", len(a.jobs), "started", started, "stopped", stopped)
+	}
+}
+
+func (a *Agent) runJob(ctx context.Context, s check.Spec) {
+	defer a.wg.Done()
+	interval := time.Duration(s.IntervalSeconds) * time.Second
+	timer := time.NewTimer(initialDelay(interval))
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+		}
+		timer.Reset(interval)
+
+		select {
+		case a.sem <- struct{}{}:
+		case <-ctx.Done():
+			return
+		}
+		res := check.Run(ctx, &s, a.runOpts)
+		<-a.sem
+		if ctx.Err() != nil {
+			return // check removed or agent stopping: the result is meaningless
+		}
+		if !res.OK {
+			slog.Debug("check failed", "check_id", s.ID, "err", res.Error)
+		}
+		select {
+		case a.results <- res:
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+// sender batches results and posts them until the results channel closes.
+func (a *Agent) sender() {
+	var buf []check.Result
+	t := time.NewTicker(flushInterval)
+	defer t.Stop()
+	flush := func() {
+		for len(buf) > 0 {
+			n := min(len(buf), maxPerPost)
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			err := a.post(ctx, buf[:n])
+			cancel()
+			if err != nil {
+				slog.Error("sending results failed; will retry", "err", err, "buffered", len(buf))
+				if len(buf) > maxBuffered {
+					drop := len(buf) - maxBuffered
+					slog.Warn("result buffer full, dropping oldest results", "dropped", drop)
+					buf = buf[drop:]
+				}
+				return
+			}
+			buf = buf[n:]
+		}
+		buf = nil
+	}
+	for {
+		select {
+		case res, ok := <-a.results:
+			if !ok {
+				flush()
+				return
+			}
+			buf = append(buf, res)
+			if len(buf) >= flushSize {
+				flush()
+			}
+		case <-t.C:
+			flush()
+		}
+	}
+}
+
+func (a *Agent) post(ctx context.Context, results []check.Result) error {
+	body, err := json.Marshal(map[string]any{"results": results})
+	if err != nil {
+		return err
+	}
+	req, err := a.newRequest(ctx, http.MethodPost, "/api/agent/v1/results", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := a.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+	if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusRequestEntityTooLarge {
+		// Retrying a rejected payload would block the queue forever.
+		slog.Error("server rejected results; dropping batch", "status", resp.Status, "count", len(results))
+		return nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("server returned %s", resp.Status)
+	}
+	return nil
+}

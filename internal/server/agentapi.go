@@ -1,0 +1,155 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/niklucky/signal/internal/check"
+	"github.com/niklucky/signal/internal/secret"
+	"github.com/niklucky/signal/internal/store"
+)
+
+// Agent protocol limits.
+const (
+	// PollIntervalSeconds tells agents how often to fetch their checks.
+	PollIntervalSeconds = 30
+	maxResultsPerPost   = 1000
+	maxResultsBody      = 8 << 20
+	maxErrorLen         = 2000
+	maxAssertionResults = check.MaxAssertions + 1
+)
+
+// ChecksResponse is the body of GET /api/agent/v1/checks.
+type ChecksResponse struct {
+	PollIntervalSeconds int          `json:"poll_interval_seconds"`
+	Checks              []check.Spec `json:"checks"`
+}
+
+// ResultsRequest is the body of POST /api/agent/v1/results.
+type ResultsRequest struct {
+	Results []check.Result `json:"results"`
+}
+
+// ResultsResponse acknowledges stored results.
+type ResultsResponse struct {
+	Accepted int `json:"accepted"`
+}
+
+func (s *Server) agentAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if !ok || !strings.HasPrefix(token, AgentTokenPrefix) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		a, err := s.store.AgentByToken(r.Context(), secret.HashToken(token))
+		if errors.Is(err, store.ErrNotFound) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		if err != nil {
+			s.serverError(w, r, err)
+			return
+		}
+		next(w, r.WithContext(context.WithValue(r.Context(), agentKey, a)))
+	}
+}
+
+func clip(s string, n int) string {
+	if len(s) > n {
+		return s[:n]
+	}
+	return s
+}
+
+func (s *Server) handleAgentChecks(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	a := agentFrom(ctx)
+	if err := s.store.TouchAgent(ctx, a.ID, clip(r.Header.Get("X-Signal-Agent-Version"), 64), clip(r.Header.Get("X-Signal-Agent-Hostname"), 255)); err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	checks, err := s.store.ChecksForAgent(ctx, a)
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	resp := ChecksResponse{PollIntervalSeconds: PollIntervalSeconds, Checks: make([]check.Spec, 0, len(checks))}
+	for _, c := range checks {
+		cfg, err := s.decryptHeaders(c.Config)
+		if err != nil {
+			slog.Error("skipping check with undecryptable secret", "check_id", c.ID, "err", err)
+			continue
+		}
+		resp.Checks = append(resp.Checks, check.Spec{
+			ID: c.ID, Type: c.Type, IntervalSeconds: c.IntervalSeconds, TimeoutMS: c.TimeoutMS, HTTP: &cfg,
+		})
+	}
+	body, err := json.Marshal(resp)
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	sum := sha256.Sum256(body)
+	etag := `"` + hex.EncodeToString(sum[:16]) + `"`
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Cache-Control", "no-store")
+	if r.Header.Get("If-None-Match") == etag {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Write(body)
+}
+
+func (s *Server) handleAgentResults(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	a := agentFrom(ctx)
+	var req ResultsRequest
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxResultsBody))
+	if err := dec.Decode(&req); err != nil {
+		http.Error(w, "invalid JSON body", http.StatusBadRequest)
+		return
+	}
+	if len(req.Results) > maxResultsPerPost {
+		http.Error(w, "too many results in one request", http.StatusRequestEntityTooLarge)
+		return
+	}
+	now := time.Now()
+	valid := req.Results[:0]
+	for _, res := range req.Results {
+		// Drop results with implausible timestamps (clock skew, replay).
+		if res.StartedAt.After(now.Add(5*time.Minute)) || res.StartedAt.Before(now.Add(-7*24*time.Hour)) {
+			continue
+		}
+		res.Error = clip(res.Error, maxErrorLen)
+		if len(res.Assertions) > maxAssertionResults {
+			res.Assertions = res.Assertions[:maxAssertionResults]
+		}
+		for i := range res.Assertions {
+			ar := &res.Assertions[i]
+			ar.Value = clip(ar.Value, 500)
+			ar.Actual = clip(ar.Actual, 500)
+			ar.Message = clip(ar.Message, 1000)
+			ar.Path = clip(ar.Path, 200)
+		}
+		valid = append(valid, res)
+	}
+	n, err := s.store.InsertResults(ctx, a, valid)
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	var buf bytes.Buffer
+	json.NewEncoder(&buf).Encode(ResultsResponse{Accepted: n})
+	w.Write(buf.Bytes())
+}

@@ -1,185 +1,315 @@
+// Command signal-server runs the Signal control plane (web UI + agent API) and
+// provides admin subcommands.
 package main
 
 import (
+	"bufio"
 	"context"
-	"database/sql"
 	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
+	"os/signal"
+	"strconv"
 	"strings"
+	"syscall"
+	"text/tabwriter"
+	"time"
 
-	"github.com/niklucky/signal/internal/config"
-	"github.com/niklucky/signal/internal/handlers"
-	"github.com/niklucky/signal/internal/models"
-	"github.com/niklucky/signal/internal/notifier"
-	"github.com/niklucky/signal/internal/scheduler"
-	"github.com/niklucky/signal/internal/storage"
-	"github.com/niklucky/signal/internal/web"
+	"golang.org/x/term"
+
+	"github.com/niklucky/signal/internal/secret"
+	"github.com/niklucky/signal/internal/server"
+	"github.com/niklucky/signal/internal/store"
 )
 
+var version = "dev"
+
+const usage = `signal-server — Signal control plane
+
+Usage:
+  signal-server [serve]                     run the server (default)
+  signal-server migrate                     apply database migrations and exit
+  signal-server useradd -email E [-org N]   create a user and org (password from stdin)
+  signal-server passwd -email E             set a user's password (from stdin)
+  signal-server agent add -name N [-region R] [-org ID]
+                                            create an agent and print its token;
+                                            without -org it joins the shared pool
+  signal-server agent list                  list all agents
+  signal-server agent rm -id ID             delete an agent
+  signal-server version
+
+Environment:
+  SIGNAL_DATABASE_URL    Postgres URL (required)
+  SIGNAL_SECRET_KEY      base64 32-byte key for secrets at rest (required for serve)
+  SIGNAL_LISTEN          listen address (default :8080)
+  SIGNAL_BASE_URL        public URL (default http://localhost:8080)
+  SIGNAL_COOKIE_SECURE   Secure session cookies (default true)
+  SIGNAL_TRUST_PROXY     use X-Forwarded-For for client IP (default false)
+  SIGNAL_RETENTION_DAYS  days of results to keep (default 30)
+  SIGNAL_LOG_LEVEL       debug, info, warn, error (default info)
+`
+
 func main() {
-	configPath := flag.String("config", "config.yaml", "path to YAML config")
-	flag.Parse()
-
 	setupLogging()
+	args := os.Args[1:]
+	cmd := "serve"
+	if len(args) > 0 {
+		cmd, args = args[0], args[1:]
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
-	cfg, err := config.Load(*configPath)
+	var err error
+	switch cmd {
+	case "serve":
+		err = serve(ctx)
+	case "migrate":
+		err = withStore(ctx, func(*store.Store) error { return nil })
+	case "useradd":
+		err = useradd(ctx, args)
+	case "passwd":
+		err = passwd(ctx, args)
+	case "agent":
+		err = agentCmd(ctx, args)
+	case "version":
+		fmt.Println(version)
+	case "help", "-h", "--help":
+		fmt.Print(usage)
+	default:
+		fmt.Fprint(os.Stderr, usage)
+		os.Exit(2)
+	}
 	if err != nil {
-		slog.Error("failed to load config", "error", err)
-		os.Exit(1)
-	}
-
-	var telegram *notifier.Telegram
-	if cfg.Telegram.Enabled {
-		telegram = notifier.NewTelegram(cfg.Telegram)
-	}
-
-	var matrix *notifier.Matrix
-	if cfg.Matrix.Enabled {
-		matrix = notifier.NewMatrix(cfg.Matrix)
-	}
-
-	var store *storage.Storage
-	if cfg.Database.URL != "" {
-		var err error
-		store, err = storage.New(cfg.Database.URL)
-		if err != nil {
-			slog.Error("failed to connect to database", "error", err)
-			os.Exit(1)
-		}
-		defer store.Close()
-		slog.Info("database connected")
-	}
-
-	http.Handle("/webhooks/grafana", handlers.NewWebhook(cfg, telegram, matrix))
-	if store != nil {
-		if err := ensureDefaultUser(store); err != nil {
-			slog.Error("failed to ensure default user", "error", err)
-			os.Exit(1)
-		}
-	}
-	web.RegisterRoutes(cfg, *configPath, store)
-
-	hosts, err := loadSchedulerHosts(cfg, store)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			slog.Info("hosts file not found, scheduler disabled", "file", cfg.Scheduler.HostsFile)
-		} else {
-			slog.Error("failed to load hosts", "error", err)
-			os.Exit(1)
-		}
-	}
-
-	if len(hosts) > 0 {
-		source := "database"
-		var eventStore storage.EventStore
-		if store == nil {
-			slog.Info("store is not configured, hosts will be loaded from file", "file", cfg.Scheduler.HostsFile)
-			source = cfg.Scheduler.HostsFile
-		} else {
-			eventStore = store
-		}
-		slog.Info("starting scheduler", "hosts", len(hosts), "source", source)
-		scheduler.New(hosts, telegram, matrix, eventStore).Start()
-	}
-	http.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("OK"))
-	})
-
-	slog.Info("starting signal server", "address", cfg.Server.Address)
-	if err := http.ListenAndServe(cfg.Server.Address, nil); err != nil {
-		slog.Error("server failed", "error", err)
+		slog.Error(err.Error())
 		os.Exit(1)
 	}
 }
-
-// ensureDefaultUser creates the default admin user if it does not exist.
-func ensureDefaultUser(store *storage.Storage) error {
-	const defaultEmail = "default@signal.local"
-	ctx := context.Background()
-	_, err := store.GetUserByEmail(ctx, defaultEmail)
-	if err == nil {
-		return nil
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return fmt.Errorf("lookup default user: %w", err)
-	}
-	if _, err := store.CreateUser(ctx, defaultEmail, "", "admin"); err != nil {
-		return fmt.Errorf("create default user: %w", err)
-	}
-	return nil
-}
-
-// loadSchedulerHosts loads hosts from the configured file.
-// If a database is configured, it syncs the file-based hosts into the database
-// and returns the hosts from the database so that events are recorded with real host IDs.
-func loadSchedulerHosts(cfg *config.Config, store *storage.Storage) ([]scheduler.ScheduledHost, error) {
-	hosts, err := scheduler.LoadHosts(cfg.Scheduler.HostsFile)
-	if err != nil {
-		return nil, err
-	}
-
-	if store == nil {
-		return hosts, nil
-	}
-
-	ctx := context.Background()
-	user, err := store.GetUserByEmail(ctx, defaultEmail)
-	if err != nil {
-		return nil, fmt.Errorf("load default user: %w", err)
-	}
-
-	for i := range hosts {
-		id, err := store.UpsertHost(ctx, user.ID, hosts[i].Host, http.StatusOK, true)
-		if err != nil {
-			return nil, fmt.Errorf("sync host %s: %w", hosts[i].Host.Name, err)
-		}
-		hosts[i].ID = id
-	}
-
-	dbHosts, err := store.GetHostsByUser(ctx, user.ID)
-	if err != nil {
-		return nil, fmt.Errorf("load hosts from database: %w", err)
-	}
-
-	scheduled := make([]scheduler.ScheduledHost, len(dbHosts))
-	for i, h := range dbHosts {
-		scheduled[i] = scheduler.ScheduledHost{
-			ID: h.ID,
-			Host: models.Host{
-				Name:           h.Name,
-				Method:         h.Method,
-				URL:            h.URL,
-				Headers:        h.Headers,
-				Body:           h.Body,
-				Timeout:        h.TimeoutSec,
-				Interval:       h.IntervalSec,
-				ResendInterval: h.ResendIntervalSec,
-			},
-		}
-	}
-	return scheduled, nil
-}
-
-const defaultEmail = "default@signal.local"
 
 func setupLogging() {
 	level := slog.LevelInfo
-	switch strings.ToLower(os.Getenv("LOG_LEVEL")) {
-	case "debug":
-		level = slog.LevelDebug
-	case "info":
-		level = slog.LevelInfo
-	case "warn":
-		level = slog.LevelWarn
-	case "error":
-		level = slog.LevelError
+	if v := os.Getenv("SIGNAL_LOG_LEVEL"); v != "" {
+		level.UnmarshalText([]byte(v))
 	}
+	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level})))
+}
 
-	handler := slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: level})
-	slog.SetDefault(slog.New(handler))
+func env(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return def
+}
+
+func envBool(key string, def bool) bool {
+	v, err := strconv.ParseBool(os.Getenv(key))
+	if err != nil {
+		return def
+	}
+	return v
+}
+
+// withStore opens the database, applies migrations and runs fn.
+func withStore(ctx context.Context, fn func(*store.Store) error) error {
+	dbURL := os.Getenv("SIGNAL_DATABASE_URL")
+	if dbURL == "" {
+		return errors.New("SIGNAL_DATABASE_URL is required")
+	}
+	st, err := store.Open(ctx, dbURL)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	if err := st.Migrate(ctx); err != nil {
+		return err
+	}
+	return fn(st)
+}
+
+func serve(ctx context.Context) error {
+	box, err := secret.NewBox(os.Getenv("SIGNAL_SECRET_KEY"))
+	if err != nil {
+		return fmt.Errorf("SIGNAL_SECRET_KEY: %w", err)
+	}
+	retention, err := strconv.Atoi(env("SIGNAL_RETENTION_DAYS", "30"))
+	if err != nil {
+		return fmt.Errorf("SIGNAL_RETENTION_DAYS: %w", err)
+	}
+	cfg := server.Config{
+		BaseURL:       strings.TrimRight(env("SIGNAL_BASE_URL", "http://localhost:8080"), "/"),
+		CookieSecure:  envBool("SIGNAL_COOKIE_SECURE", true),
+		TrustProxy:    envBool("SIGNAL_TRUST_PROXY", false),
+		RetentionDays: retention,
+		Version:       version,
+	}
+	return withStore(ctx, func(st *store.Store) error {
+		srv, err := server.New(cfg, st, box)
+		if err != nil {
+			return err
+		}
+		go srv.RunJobs(ctx)
+
+		httpSrv := &http.Server{
+			Addr:              env("SIGNAL_LISTEN", ":8080"),
+			Handler:           srv.Handler(),
+			ReadHeaderTimeout: 10 * time.Second,
+			ReadTimeout:       60 * time.Second,
+			WriteTimeout:      60 * time.Second,
+			IdleTimeout:       120 * time.Second,
+			MaxHeaderBytes:    64 << 10,
+		}
+		errc := make(chan error, 1)
+		go func() { errc <- httpSrv.ListenAndServe() }()
+		slog.Info("signal server listening", "addr", httpSrv.Addr, "version", version, "base_url", cfg.BaseURL)
+
+		select {
+		case err := <-errc:
+			return err
+		case <-ctx.Done():
+		}
+		slog.Info("shutting down")
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		return httpSrv.Shutdown(shutdownCtx)
+	})
+}
+
+// readPassword reads a password from the terminal (no echo) or a line from stdin.
+func readPassword(prompt string) (string, error) {
+	fd := int(os.Stdin.Fd())
+	if term.IsTerminal(fd) {
+		fmt.Fprint(os.Stderr, prompt)
+		b, err := term.ReadPassword(fd)
+		fmt.Fprintln(os.Stderr)
+		return string(b), err
+	}
+	line, err := bufio.NewReader(os.Stdin).ReadString('\n')
+	if err != nil && line == "" {
+		return "", errors.New("no password on stdin")
+	}
+	return strings.TrimRight(line, "\r\n"), nil
+}
+
+func useradd(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("useradd", flag.ExitOnError)
+	email := fs.String("email", "", "user email")
+	org := fs.String("org", "", "organization name (default: email)")
+	fs.Parse(args)
+	if *email == "" || !strings.Contains(*email, "@") {
+		return errors.New("-email is required")
+	}
+	if *org == "" {
+		*org = *email
+	}
+	pw, err := readPassword("Password: ")
+	if err != nil {
+		return err
+	}
+	hash, err := server.HashPassword(pw)
+	if err != nil {
+		return err
+	}
+	return withStore(ctx, func(st *store.Store) error {
+		u, o, err := st.CreateUserWithOrg(ctx, *email, hash, *org)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("created user %s (id %d) in org %q (id %d)\n", u.Email, u.ID, o.Name, o.ID)
+		return nil
+	})
+}
+
+func passwd(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("passwd", flag.ExitOnError)
+	email := fs.String("email", "", "user email")
+	fs.Parse(args)
+	if *email == "" {
+		return errors.New("-email is required")
+	}
+	pw, err := readPassword("New password: ")
+	if err != nil {
+		return err
+	}
+	hash, err := server.HashPassword(pw)
+	if err != nil {
+		return err
+	}
+	return withStore(ctx, func(st *store.Store) error {
+		u, err := st.UserByEmail(ctx, *email)
+		if err != nil {
+			return fmt.Errorf("user %s: %w", *email, err)
+		}
+		if err := st.SetPassword(ctx, u.ID, hash); err != nil {
+			return err
+		}
+		fmt.Println("password updated; existing sessions signed out")
+		return nil
+	})
+}
+
+func agentCmd(ctx context.Context, args []string) error {
+	if len(args) == 0 {
+		return errors.New("usage: signal-server agent add|list|rm")
+	}
+	switch args[0] {
+	case "add":
+		fs := flag.NewFlagSet("agent add", flag.ExitOnError)
+		name := fs.String("name", "", "agent name")
+		region := fs.String("region", "", "region label, e.g. eu-central")
+		org := fs.Int64("org", 0, "org ID for a private agent (default: shared pool)")
+		fs.Parse(args[1:])
+		if *name == "" {
+			return errors.New("-name is required")
+		}
+		var orgID *int64
+		if *org > 0 {
+			orgID = org
+		}
+		token := secret.NewToken(server.AgentTokenPrefix)
+		return withStore(ctx, func(st *store.Store) error {
+			a, err := st.CreateAgent(ctx, orgID, *name, *region, secret.HashToken(token))
+			if err != nil {
+				return err
+			}
+			scope := "shared"
+			if orgID != nil {
+				scope = fmt.Sprintf("org %d", *orgID)
+			}
+			fmt.Fprintf(os.Stderr, "created agent %q (id %d, %s). Token (shown once):\n", a.Name, a.ID, scope)
+			fmt.Println(token)
+			return nil
+		})
+	case "list":
+		return withStore(ctx, func(st *store.Store) error {
+			agents, err := st.ListAllAgents(ctx)
+			if err != nil {
+				return err
+			}
+			tw := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+			fmt.Fprintln(tw, "ID\tNAME\tREGION\tSCOPE\tVERSION\tLAST SEEN")
+			for _, a := range agents {
+				scope := "shared"
+				if a.OrgID != nil {
+					scope = fmt.Sprintf("org %d", *a.OrgID)
+				}
+				seen := "never"
+				if a.LastSeenAt != nil {
+					seen = a.LastSeenAt.Format(time.RFC3339)
+				}
+				fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\t%s\n", a.ID, a.Name, a.Region, scope, a.Version, seen)
+			}
+			return tw.Flush()
+		})
+	case "rm":
+		fs := flag.NewFlagSet("agent rm", flag.ExitOnError)
+		id := fs.Int64("id", 0, "agent ID")
+		fs.Parse(args[1:])
+		if *id <= 0 {
+			return errors.New("-id is required")
+		}
+		return withStore(ctx, func(st *store.Store) error { return st.DeleteAgentByID(ctx, *id) })
+	}
+	return fmt.Errorf("unknown agent subcommand %q", args[0])
 }

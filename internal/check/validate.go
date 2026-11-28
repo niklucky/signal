@@ -1,0 +1,188 @@
+package check
+
+import (
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"regexp"
+	"slices"
+	"strings"
+
+	"golang.org/x/net/http/httpguts"
+)
+
+// Limits shared by the server (validation) and agents (enforcement).
+const (
+	MinIntervalSeconds = 30
+	MaxIntervalSeconds = 24 * 60 * 60
+	MinTimeoutMS       = 500
+	MaxTimeoutMS       = 60_000
+	MaxRequestBody     = 64 << 10
+	MaxHeaders         = 50
+	MaxAssertions      = 50
+	MaxSchemaSize      = 64 << 10
+)
+
+var allowedMethods = []string{
+	http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut,
+	http.MethodPatch, http.MethodDelete, http.MethodOptions,
+}
+
+// Methods lists supported HTTP methods, for forms.
+func Methods() []string { return slices.Clone(allowedMethods) }
+
+// sourceOps lists which operators each source supports.
+var sourceOps = map[string][]string{
+	SourceStatusCode:   {OpEq, OpNeq, OpIn, OpLt, OpLte, OpGt, OpGte},
+	SourceResponseTime: {OpLt, OpLte, OpGt, OpGte},
+	SourceHeader:       {OpExists, OpNotExists, OpEq, OpNeq, OpContains, OpNotContains, OpMatches},
+	SourceBody:         {OpContains, OpNotContains, OpMatches, OpEq},
+	SourceJSON:         {OpExists, OpNotExists, OpEq, OpNeq, OpContains, OpNotContains, OpMatches, OpLt, OpLte, OpGt, OpGte},
+	SourceJSONSchema:   {OpValid},
+}
+
+// Sources lists assertion sources in display order, for forms.
+func Sources() []string {
+	return []string{SourceStatusCode, SourceResponseTime, SourceHeader, SourceBody, SourceJSON, SourceJSONSchema}
+}
+
+// OpsFor returns the operators valid for an assertion source.
+func OpsFor(source string) []string { return slices.Clone(sourceOps[source]) }
+
+// AllOps returns every operator, for forms.
+func AllOps() []string {
+	return []string{OpEq, OpNeq, OpLt, OpLte, OpGt, OpGte, OpIn, OpContains, OpNotContains, OpMatches, OpExists, OpNotExists, OpValid}
+}
+
+// ValidationError collects user-facing problems with a check definition.
+type ValidationError struct{ Problems []string }
+
+func (e *ValidationError) Error() string { return strings.Join(e.Problems, "; ") }
+
+// Validate checks a spec for problems a user can fix.
+func (s *Spec) Validate() error {
+	var p []string
+	if s.Type != TypeHTTP {
+		p = append(p, fmt.Sprintf("unsupported check type %q", s.Type))
+	}
+	if s.IntervalSeconds < MinIntervalSeconds || s.IntervalSeconds > MaxIntervalSeconds {
+		p = append(p, fmt.Sprintf("interval must be between %d and %d seconds", MinIntervalSeconds, MaxIntervalSeconds))
+	}
+	if s.TimeoutMS < MinTimeoutMS || s.TimeoutMS > MaxTimeoutMS {
+		p = append(p, fmt.Sprintf("timeout must be between %d and %d ms", MinTimeoutMS, MaxTimeoutMS))
+	}
+	if s.Type == TypeHTTP {
+		if s.HTTP == nil {
+			p = append(p, "missing HTTP configuration")
+		} else {
+			p = append(p, s.HTTP.problems()...)
+		}
+	}
+	if len(p) > 0 {
+		return &ValidationError{Problems: p}
+	}
+	return nil
+}
+
+func (c *HTTPConfig) problems() []string {
+	var p []string
+	if !slices.Contains(allowedMethods, c.Method) {
+		p = append(p, fmt.Sprintf("unsupported method %q", c.Method))
+	}
+	if err := validateURL(c.URL); err != nil {
+		p = append(p, err.Error())
+	}
+	if len(c.Body) > MaxRequestBody {
+		p = append(p, fmt.Sprintf("request body exceeds %d bytes", MaxRequestBody))
+	}
+	if len(c.Headers) > MaxHeaders {
+		p = append(p, fmt.Sprintf("at most %d headers are allowed", MaxHeaders))
+	}
+	for _, h := range c.Headers {
+		if !httpguts.ValidHeaderFieldName(h.Name) {
+			p = append(p, fmt.Sprintf("invalid header name %q", h.Name))
+		}
+		if !httpguts.ValidHeaderFieldValue(h.Value) {
+			p = append(p, fmt.Sprintf("invalid value for header %q", h.Name))
+		}
+		if strings.EqualFold(h.Name, "Host") || strings.EqualFold(h.Name, "Content-Length") {
+			p = append(p, fmt.Sprintf("header %q cannot be set", h.Name))
+		}
+	}
+	if len(c.Assertions) > MaxAssertions {
+		p = append(p, fmt.Sprintf("at most %d assertions are allowed", MaxAssertions))
+	}
+	for i, a := range c.Assertions {
+		if err := validateAssertion(a); err != nil {
+			p = append(p, fmt.Sprintf("assertion %d: %v", i+1, err))
+		}
+	}
+	return p
+}
+
+func validateURL(raw string) error {
+	if raw == "" {
+		return errors.New("URL is required")
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("invalid URL: %v", err)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return errors.New("URL must start with http:// or https://")
+	}
+	if u.Hostname() == "" {
+		return errors.New("URL must include a host")
+	}
+	if u.User != nil {
+		return errors.New("credentials in the URL are not allowed; use an Authorization header marked secret")
+	}
+	return nil
+}
+
+func validateAssertion(a Assertion) error {
+	ops, ok := sourceOps[a.Source]
+	if !ok {
+		return fmt.Errorf("unknown source %q", a.Source)
+	}
+	if !slices.Contains(ops, a.Op) {
+		return fmt.Errorf("operator %q is not supported for %s", a.Op, a.Source)
+	}
+	switch a.Source {
+	case SourceHeader:
+		if !httpguts.ValidHeaderFieldName(a.Path) {
+			return fmt.Errorf("invalid header name %q", a.Path)
+		}
+	case SourceJSON:
+		if a.Path == "" {
+			return errors.New("JSON path is required")
+		}
+	case SourceJSONSchema:
+		if len(a.Value) > MaxSchemaSize {
+			return fmt.Errorf("schema exceeds %d bytes", MaxSchemaSize)
+		}
+		if !isJSON(a.Value) {
+			return errors.New("schema is not valid JSON")
+		}
+		if _, err := compileSchema(a.Value); err != nil {
+			return fmt.Errorf("invalid schema: %v", err)
+		}
+		return nil
+	}
+	switch a.Op {
+	case OpMatches:
+		if _, err := regexp.Compile(a.Value); err != nil {
+			return fmt.Errorf("invalid regular expression: %v", err)
+		}
+	case OpIn:
+		if _, err := parseCodeRanges(a.Value); err != nil {
+			return err
+		}
+	case OpLt, OpLte, OpGt, OpGte:
+		if _, err := compare(a.Source, a.Op, "0", true, a.Value); err != nil {
+			return err
+		}
+	}
+	return nil
+}

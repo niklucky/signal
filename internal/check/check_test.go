@@ -1,0 +1,182 @@
+package check
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"strings"
+	"testing"
+	"time"
+)
+
+func spec(url string, assertions ...Assertion) *Spec {
+	return &Spec{
+		ID: 1, Type: TypeHTTP, IntervalSeconds: 60, TimeoutMS: 2000,
+		HTTP: &HTTPConfig{Method: http.MethodGet, URL: url, Assertions: assertions},
+	}
+}
+
+var allowLocal = RunOptions{AllowPrivate: true, UserAgent: "signal-test"}
+
+func TestRunHTTPAssertions(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Api-Key") != "secret" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"status":"ok","items":[{"id":1},{"id":2}],"count":2,"version":"1.4.2"}`))
+	}))
+	defer srv.Close()
+
+	s := spec(srv.URL,
+		Assertion{Source: SourceStatusCode, Op: OpEq, Value: "200"},
+		Assertion{Source: SourceHeader, Path: "content-type", Op: OpContains, Value: "json"},
+		Assertion{Source: SourceJSON, Path: "status", Op: OpEq, Value: "ok"},
+		Assertion{Source: SourceJSON, Path: "items.#", Op: OpGte, Value: "2"},
+		Assertion{Source: SourceJSON, Path: "count", Op: OpEq, Value: "2.0"},
+		Assertion{Source: SourceJSON, Path: "version", Op: OpMatches, Value: `^1\.\d+`},
+		Assertion{Source: SourceJSON, Path: "error", Op: OpNotExists},
+		Assertion{Source: SourceResponseTime, Op: OpLt, Value: "2000"},
+		Assertion{Source: SourceJSONSchema, Op: OpValid, Value: `{"type":"object","required":["status","items"],"properties":{"items":{"type":"array","minItems":1}}}`},
+	)
+	s.HTTP.Headers = []Header{{Name: "X-Api-Key", Value: "secret", Secret: true}}
+	if err := s.Validate(); err != nil {
+		t.Fatalf("validate: %v", err)
+	}
+	res := Run(context.Background(), s, allowLocal)
+	if !res.OK {
+		t.Fatalf("expected ok, got error %q; assertions %+v", res.Error, res.Assertions)
+	}
+	if res.StatusCode != 200 || res.Timings.TotalMS <= 0 || res.Timings.TTFBMS <= 0 {
+		t.Fatalf("unexpected result %+v", res)
+	}
+	if len(res.Assertions) != 9 {
+		t.Fatalf("want 9 assertion results, got %d", len(res.Assertions))
+	}
+	if res.Assertions[8].Value != "" {
+		t.Fatalf("schema should not be echoed into results")
+	}
+
+	// Without the key the implicit status check fails.
+	s.HTTP.Headers = nil
+	s.HTTP.Assertions = nil
+	res = Run(context.Background(), s, allowLocal)
+	if res.OK || res.StatusCode != 401 || !strings.Contains(res.Error, "status_code") {
+		t.Fatalf("expected implicit status failure, got %+v", res)
+	}
+}
+
+func TestRunHTTPFailures(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/slow":
+			time.Sleep(1500 * time.Millisecond)
+		case "/html":
+			w.Write([]byte("<html>Something went wrong</html>"))
+		case "/redirect":
+			http.Redirect(w, r, "/html", http.StatusFound)
+		}
+	}))
+	defer srv.Close()
+
+	s := spec(srv.URL + "/slow")
+	s.TimeoutMS = 500
+	if res := Run(context.Background(), s, allowLocal); res.OK || !strings.Contains(res.Error, "timeout") {
+		t.Fatalf("expected timeout, got %+v", res)
+	}
+
+	s = spec(srv.URL+"/html", Assertion{Source: SourceJSON, Path: "a", Op: OpExists})
+	if res := Run(context.Background(), s, allowLocal); res.OK || !strings.Contains(res.Error, "not valid JSON") {
+		t.Fatalf("expected JSON failure, got %+v", res)
+	}
+
+	s = spec(srv.URL+"/html", Assertion{Source: SourceBody, Op: OpNotContains, Value: "went wrong"})
+	if res := Run(context.Background(), s, allowLocal); res.OK {
+		t.Fatalf("expected body assertion failure, got %+v", res)
+	}
+
+	s = spec(srv.URL + "/redirect")
+	if res := Run(context.Background(), s, allowLocal); res.StatusCode != 302 {
+		t.Fatalf("expected 302 without following, got %d", res.StatusCode)
+	}
+	s.HTTP.FollowRedirects = true
+	if res := Run(context.Background(), s, allowLocal); res.StatusCode != 200 {
+		t.Fatalf("expected 200 after following, got %d", res.StatusCode)
+	}
+}
+
+func TestPrivateTargetsBlocked(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer srv.Close()
+
+	res := Run(context.Background(), spec(srv.URL), RunOptions{})
+	if res.OK || !strings.HasPrefix(res.Error, "blocked:") {
+		t.Fatalf("expected loopback to be blocked, got %+v", res)
+	}
+	// "localhost" resolves to loopback; the guard runs on the resolved address.
+	res = Run(context.Background(), spec(strings.Replace(srv.URL, "127.0.0.1", "localhost", 1)), RunOptions{})
+	if res.OK || !strings.HasPrefix(res.Error, "blocked:") {
+		t.Fatalf("expected localhost to be blocked, got %+v", res)
+	}
+}
+
+func TestIsPublicAddr(t *testing.T) {
+	cases := map[string]bool{
+		"8.8.8.8": true, "1.1.1.1": true, "2606:4700:4700::1111": true,
+		"127.0.0.1": false, "10.1.2.3": false, "172.16.0.1": false, "192.168.1.1": false,
+		"169.254.169.254": false, "100.64.0.1": false, "0.0.0.0": false, "::1": false,
+		"fe80::1": false, "fd00::1": false, "::ffff:127.0.0.1": false, "64:ff9b::a00:1": false,
+		"224.0.0.1": false, "255.255.255.255": false,
+	}
+	for addr, want := range cases {
+		if got := IsPublicAddr(netip.MustParseAddr(addr)); got != want {
+			t.Errorf("IsPublicAddr(%s) = %v, want %v", addr, got, want)
+		}
+	}
+}
+
+func TestStatusCodeIn(t *testing.T) {
+	for _, tc := range []struct {
+		code, expr string
+		want       bool
+	}{
+		{"200", "200-299", true}, {"304", "200-299,304", true}, {"404", "200-299,304", false}, {"201", "201", true},
+	} {
+		got, err := compare(SourceStatusCode, OpIn, tc.code, true, tc.expr)
+		if err != nil || got != tc.want {
+			t.Errorf("in(%s, %s) = %v, %v", tc.code, tc.expr, got, err)
+		}
+	}
+}
+
+func TestValidate(t *testing.T) {
+	bad := []*Spec{
+		spec("ftp://example.com"),
+		spec("https://user:pass@example.com"),
+		spec("https://example.com", Assertion{Source: SourceJSON, Op: OpEq, Value: "x"}),
+		spec("https://example.com", Assertion{Source: SourceBody, Op: OpMatches, Value: "("}),
+		spec("https://example.com", Assertion{Source: SourceResponseTime, Op: OpContains, Value: "1"}),
+		spec("https://example.com", Assertion{Source: SourceJSONSchema, Op: OpValid, Value: `{"$ref":"https://evil.example/schema.json"}`}),
+		spec("https://example.com", Assertion{Source: SourceJSONSchema, Op: OpValid, Value: `{"$ref":"file:///etc/passwd"}`}),
+	}
+	for i, s := range bad {
+		if err := s.Validate(); err == nil {
+			t.Errorf("case %d: expected validation error", i)
+		}
+	}
+	s := spec("https://example.com")
+	s.IntervalSeconds = 5
+	if err := s.Validate(); err == nil {
+		t.Error("expected interval error")
+	}
+	s = spec("https://example.com")
+	s.HTTP.Headers = []Header{{Name: "Bad Header", Value: "x"}}
+	if err := s.Validate(); err == nil {
+		t.Error("expected header error")
+	}
+	if err := spec("https://example.com/api?x=1").Validate(); err != nil {
+		t.Errorf("unexpected error: %v", err)
+	}
+}

@@ -1,0 +1,229 @@
+package check
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptrace"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+)
+
+// ErrPrivateTarget is returned when a check targets a non-public address on an
+// agent that does not allow private targets.
+var ErrPrivateTarget = errors.New("target address is not public")
+
+// DefaultMaxBody is how much of a response body is read and kept for
+// assertions. Anything beyond is discarded (and counted in BodySize).
+const DefaultMaxBody = 1 << 20
+
+// maxRedirects caps redirect chains when FollowRedirects is set.
+const maxRedirects = 10
+
+// RunOptions control how an agent executes checks.
+type RunOptions struct {
+	// AllowPrivate permits targets on loopback, private and link-local
+	// networks. Leave false on shared agents to prevent SSRF into the agent
+	// host's network.
+	AllowPrivate bool
+	UserAgent    string
+	MaxBody      int64
+}
+
+// Run executes a spec and returns its result. It never panics on bad input;
+// problems are reported in Result.Error.
+func Run(ctx context.Context, s *Spec, opts RunOptions) Result {
+	switch {
+	case s.Type == TypeHTTP && s.HTTP != nil:
+		return runHTTP(ctx, s, opts)
+	default:
+		return Result{CheckID: s.ID, StartedAt: time.Now().UTC(), Error: fmt.Sprintf("unsupported check type %q", s.Type)}
+	}
+}
+
+func runHTTP(ctx context.Context, s *Spec, opts RunOptions) Result {
+	cfg := s.HTTP
+	res := Result{CheckID: s.ID, StartedAt: time.Now().UTC()}
+	if opts.MaxBody <= 0 {
+		opts.MaxBody = DefaultMaxBody
+	}
+	timeout := time.Duration(s.TimeoutMS) * time.Millisecond
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	var body io.Reader
+	if cfg.Body != "" {
+		body = strings.NewReader(cfg.Body)
+	}
+	req, err := http.NewRequestWithContext(ctx, cfg.Method, cfg.URL, body)
+	if err != nil {
+		res.Error = err.Error()
+		return res
+	}
+	if opts.UserAgent != "" {
+		req.Header.Set("User-Agent", opts.UserAgent)
+	}
+	for _, h := range cfg.Headers {
+		req.Header.Add(h.Name, h.Value)
+	}
+
+	dialer := &net.Dialer{Timeout: timeout}
+	if !opts.AllowPrivate {
+		dialer.Control = publicOnlyControl
+	}
+	transport := &http.Transport{
+		Proxy:                  nil, // never route through an env proxy: the guard must see the real target
+		DialContext:            dialer.DialContext,
+		TLSHandshakeTimeout:    timeout,
+		ResponseHeaderTimeout:  timeout,
+		DisableKeepAlives:      true, // fresh connection each run so timings include DNS/TCP/TLS
+		ForceAttemptHTTP2:      true,
+		MaxResponseHeaderBytes: 1 << 20,
+		TLSClientConfig:        &tls.Config{MinVersion: tls.VersionTLS12},
+	}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{
+		Transport: transport,
+		CheckRedirect: func(_ *http.Request, via []*http.Request) error {
+			if !cfg.FollowRedirects {
+				return http.ErrUseLastResponse
+			}
+			if len(via) >= maxRedirects {
+				return fmt.Errorf("stopped after %d redirects", maxRedirects)
+			}
+			return nil
+		},
+	}
+
+	var t phaseTimer
+	req = req.WithContext(httptrace.WithClientTrace(ctx, t.trace()))
+
+	start := time.Now()
+	t.start = start
+	resp, err := client.Do(req)
+	if err != nil {
+		res.Timings = t.timings(time.Since(start))
+		res.Error = describeError(err, timeout)
+		return res
+	}
+	defer resp.Body.Close()
+
+	buf, readErr := io.ReadAll(io.LimitReader(resp.Body, opts.MaxBody))
+	extra, _ := io.Copy(io.Discard, resp.Body)
+	total := time.Since(start)
+	res.Timings = t.timings(total)
+	res.StatusCode = resp.StatusCode
+	res.BodySize = int64(len(buf)) + extra
+	if resp.TLS != nil && len(resp.TLS.PeerCertificates) > 0 {
+		exp := resp.TLS.PeerCertificates[0].NotAfter.UTC()
+		res.TLSExpiresAt = &exp
+	}
+	if readErr != nil {
+		res.Error = "reading body: " + describeError(readErr, timeout)
+		return res
+	}
+
+	r := &response{statusCode: resp.StatusCode, header: resp.Header, body: buf, totalMS: res.Timings.TotalMS}
+	res.OK = true
+	assertions := cfg.Assertions
+	if !slices.ContainsFunc(assertions, func(a Assertion) bool { return a.Source == SourceStatusCode }) {
+		// Without an explicit status assertion, anything below 400 passes.
+		assertions = append([]Assertion{{Source: SourceStatusCode, Op: OpIn, Value: "100-399"}}, assertions...)
+	}
+	for _, a := range assertions {
+		ar := evaluate(a, r)
+		if !ar.OK {
+			res.OK = false
+		}
+		res.Assertions = append(res.Assertions, ar)
+	}
+	if !res.OK {
+		for _, ar := range res.Assertions {
+			if !ar.OK {
+				res.Error = "assertion failed: " + ar.Message
+				break
+			}
+		}
+	}
+	return res
+}
+
+func describeError(err error, timeout time.Duration) string {
+	if errors.Is(err, ErrPrivateTarget) {
+		var opErr *net.OpError
+		if errors.As(err, &opErr) && opErr.Err != nil {
+			return "blocked: " + opErr.Err.Error()
+		}
+		return "blocked: " + ErrPrivateTarget.Error()
+	}
+	if errors.Is(err, context.DeadlineExceeded) || isTimeout(err) {
+		return fmt.Sprintf("timeout after %s", timeout)
+	}
+	return err.Error()
+}
+
+func isTimeout(err error) bool {
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
+// phaseTimer records request phase boundaries via httptrace. With redirects,
+// the last hop's phases win; TTFB and total are measured from the start.
+// Hooks may fire from concurrent dial goroutines (Happy Eyeballs), hence the
+// mutex.
+type phaseTimer struct {
+	mu                  sync.Mutex
+	start               time.Time
+	dnsStart, dnsDone   time.Time
+	connStart, connDone time.Time
+	tlsStart, tlsDone   time.Time
+	firstByte           time.Time
+}
+
+func (t *phaseTimer) mark(dst *time.Time, onlyFirst bool) {
+	now := time.Now()
+	t.mu.Lock()
+	if !onlyFirst || dst.IsZero() {
+		*dst = now
+	}
+	t.mu.Unlock()
+}
+
+func (t *phaseTimer) trace() *httptrace.ClientTrace {
+	return &httptrace.ClientTrace{
+		DNSStart:             func(httptrace.DNSStartInfo) { t.mark(&t.dnsStart, false) },
+		DNSDone:              func(httptrace.DNSDoneInfo) { t.mark(&t.dnsDone, false) },
+		ConnectStart:         func(string, string) { t.mark(&t.connStart, false) },
+		ConnectDone:          func(string, string, error) { t.mark(&t.connDone, false) },
+		TLSHandshakeStart:    func() { t.mark(&t.tlsStart, false) },
+		TLSHandshakeDone:     func(tls.ConnectionState, error) { t.mark(&t.tlsDone, false) },
+		GotFirstResponseByte: func() { t.mark(&t.firstByte, true) },
+	}
+}
+
+func (t *phaseTimer) timings(total time.Duration) Timings {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return Timings{
+		DNSMS:     span(t.dnsStart, t.dnsDone),
+		ConnectMS: span(t.connStart, t.connDone),
+		TLSMS:     span(t.tlsStart, t.tlsDone),
+		TTFBMS:    span(t.start, t.firstByte),
+		TotalMS:   ms(total),
+	}
+}
+
+func span(a, b time.Time) float64 {
+	if a.IsZero() || b.IsZero() || b.Before(a) {
+		return 0
+	}
+	return ms(b.Sub(a))
+}
+
+func ms(d time.Duration) float64 { return float64(d.Microseconds()) / 1000 }

@@ -23,6 +23,8 @@ type agentsData struct {
 	Regions      []string
 	Notice       agentsNotice
 	BaseURL      string
+	InstallOK    bool
+	InsecureHTTP bool
 }
 
 func (s *Server) handleAgents(w http.ResponseWriter, r *http.Request) {
@@ -49,6 +51,7 @@ func (s *Server) renderAgents(w http.ResponseWriter, r *http.Request, notice age
 	}
 	s.render(w, r, http.StatusOK, "agents", "Agents", "agents", agentsData{
 		Agents: agents, EnrollTokens: tokens, Regions: regions, Notice: notice, BaseURL: s.cfg.BaseURL,
+		InstallOK: s.installAllowed(), InsecureHTTP: !strings.HasPrefix(s.cfg.BaseURL, "https://"),
 	})
 }
 

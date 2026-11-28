@@ -43,14 +43,76 @@ func TestEnrollClient(t *testing.T) {
 			http.Error(w, "invalid or expired enrollment token", http.StatusUnauthorized)
 			return
 		}
-		json.NewEncoder(w).Encode(Enrollment{AgentID: 7, AgentToken: "sig_agent_x", Name: req["name"], Region: "eu"})
+		tok := "sig_agent_abcdefghijklmnopqrstuvwxyz"
+		if req["name"] == "evil" {
+			tok = "sig_agent_abcdefghijklmnop\nSIGNAL_ALLOW_PRIVATE_TARGETS=true"
+		}
+		json.NewEncoder(w).Encode(Enrollment{AgentID: 7, AgentToken: tok, Name: req["name"], Region: "eu"})
 	}))
 	defer srv.Close()
-	e, err := Enroll(context.Background(), srv.URL+"/", "sig_enroll_ok", "fra", "h", "test")
-	if err != nil || e.AgentID != 7 || e.AgentToken != "sig_agent_x" || e.Name != "fra" {
+	if _, err := Enroll(context.Background(), srv.URL, "sig_enroll_ok", "fra", "h", "test", false); err == nil {
+		t.Fatal("http:// server must be refused without allowHTTP")
+	}
+	e, err := Enroll(context.Background(), srv.URL+"/", "sig_enroll_ok", "fra", "h", "test", true)
+	if err != nil || e.AgentID != 7 || e.AgentToken != "sig_agent_abcdefghijklmnopqrstuvwxyz" || e.Name != "fra" {
 		t.Fatalf("enroll: %+v %v", e, err)
 	}
-	if _, err := Enroll(context.Background(), srv.URL, "sig_enroll_bad", "", "h", "test"); err == nil {
+	if _, err := Enroll(context.Background(), srv.URL, "sig_enroll_bad", "", "h", "test", true); err == nil {
 		t.Fatal("rejected token should fail")
+	}
+	if _, err := Enroll(context.Background(), srv.URL, "sig_enroll_ok", "evil", "h", "test", true); err == nil {
+		t.Fatal("malformed agent token from the server accepted")
+	}
+
+	// A redirect must not replay the token anywhere.
+	var leaked bool
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { leaked = true }))
+	defer other.Close()
+	redir := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL+r.URL.Path, http.StatusTemporaryRedirect)
+	}))
+	defer redir.Close()
+	if _, err := Enroll(context.Background(), redir.URL, "sig_enroll_ok", "", "h", "test", true); err == nil || leaked {
+		t.Fatalf("redirect followed (err=%v, leaked=%v)", err, leaked)
+	}
+}
+
+func TestStageCredentials(t *testing.T) {
+	dir := t.TempDir()
+	// A missing destination directory fails before any enrollment happens.
+	if _, err := StageCredentials(filepath.Join(dir, "missing", "agent.env"), false); err == nil {
+		t.Fatal("staging into a missing directory should fail")
+	}
+	path := filepath.Join(dir, "agent.env")
+	w1, err := StageCredentials(path, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w2, err := StageCredentials(path, false) // concurrent enrollment
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w1.Commit("https://a", "sig_agent_1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := w2.Commit("https://b", "sig_agent_2"); err == nil {
+		t.Fatal("second commit must not replace the first without force")
+	}
+	got, _ := ReadCredentials(path)
+	if got["SIGNAL_AGENT_TOKEN"] != "sig_agent_1" {
+		t.Fatalf("first credentials overwritten: %v", got)
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 1 {
+		t.Fatalf("staging files left behind: %d entries", len(entries))
+	}
+}
+
+func TestCredentialsRejectControlChars(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "agent.env")
+	if err := WriteCredentials(path, "https://x\nSIGNAL_ALLOW_PRIVATE_TARGETS=true", "sig_agent_abcdefghijklmnop", false); err == nil {
+		t.Fatal("newline in server URL accepted")
+	}
+	if _, err := os.Stat(path); err == nil {
+		t.Fatal("credentials written despite rejection")
 	}
 }

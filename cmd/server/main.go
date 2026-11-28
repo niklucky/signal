@@ -40,6 +40,8 @@ Usage:
   signal-server agent enroll-token [-region R] [-uses N] [-ttl 24h] [-org ID]
                                             create an enrollment token for the install
                                             script; without -org agents join the shared pool
+  signal-server agent enroll-tokens         list usable enrollment tokens (all orgs and shared)
+  signal-server agent revoke-token -id ID   revoke an enrollment token
   signal-server agent list                  list all agents
   signal-server agent rm -id ID             delete an agent
   signal-server version
@@ -51,6 +53,8 @@ Environment:
   SIGNAL_BASE_URL        public URL (default http://localhost:8080)
   SIGNAL_COOKIE_SECURE   Secure session cookies (default true)
   SIGNAL_TRUST_PROXY     use X-Forwarded-For for client IP (default false)
+  SIGNAL_ALLOW_HTTP_INSTALL  show the agent install command on a plain-http
+                         SIGNAL_BASE_URL (development only; default false)
   SIGNAL_RETENTION_DAYS  days of results to keep (default 30)
   SIGNAL_LOG_LEVEL       debug, info, warn, error (default info)
 `
@@ -141,11 +145,12 @@ func serve(ctx context.Context) error {
 		return fmt.Errorf("SIGNAL_RETENTION_DAYS: %w", err)
 	}
 	cfg := server.Config{
-		BaseURL:       strings.TrimRight(env("SIGNAL_BASE_URL", "http://localhost:8080"), "/"),
-		CookieSecure:  envBool("SIGNAL_COOKIE_SECURE", true),
-		TrustProxy:    envBool("SIGNAL_TRUST_PROXY", false),
-		RetentionDays: retention,
-		Version:       version,
+		BaseURL:          strings.TrimRight(env("SIGNAL_BASE_URL", "http://localhost:8080"), "/"),
+		CookieSecure:     envBool("SIGNAL_COOKIE_SECURE", true),
+		TrustProxy:       envBool("SIGNAL_TRUST_PROXY", false),
+		AllowHTTPInstall: envBool("SIGNAL_ALLOW_HTTP_INSTALL", false),
+		RetentionDays:    retention,
+		Version:          version,
 	}
 	return withStore(ctx, func(st *store.Store) error {
 		srv, err := server.New(cfg, st, box)
@@ -271,6 +276,9 @@ func agentCmd(ctx context.Context, args []string) error {
 			return err
 		}
 		*region = reg
+		if *org < 0 {
+			return errors.New("-org must be a positive org ID (omit it for the shared pool)")
+		}
 		var orgID *int64
 		if *org > 0 {
 			orgID = org
@@ -306,6 +314,9 @@ func agentCmd(ctx context.Context, args []string) error {
 		if *ttl <= 0 || *ttl > 7*24*time.Hour {
 			return errors.New("-ttl must be between 1s and 168h")
 		}
+		if *org < 0 {
+			return errors.New("-org must be a positive org ID (omit it for the shared pool)")
+		}
 		var orgID *int64
 		if *org > 0 {
 			orgID = org
@@ -321,10 +332,37 @@ func agentCmd(ctx context.Context, args []string) error {
 				scope = fmt.Sprintf("org %d", *orgID)
 			}
 			base := strings.TrimRight(env("SIGNAL_BASE_URL", "https://signal.example.com"), "/")
-			fmt.Fprintf(os.Stderr, "enrollment token for %s, %d use(s), expires %s. Install with:\n\n", scope, t.UsesLeft, t.ExpiresAt.Format(time.RFC3339))
-			fmt.Printf("curl -fsSL %s/install-agent.sh | sudo sh -s -- --server %s --token %s\n", base, base, token)
+			fmt.Fprintf(os.Stderr, "enrollment token %d for %s, %d use(s), expires %s (revoke: signal-server agent revoke-token -id %d)\n\n",
+				t.ID, scope, t.UsesLeft, t.ExpiresAt.Format(time.RFC3339), t.ID)
+			fmt.Fprintf(os.Stderr, "Install (paste the token when prompted):\n  curl -fsSL --proto '=https' --tlsv1.2 %s/install-agent.sh | sudo sh -s -- --server %s\n\nToken:\n", base, base)
+			fmt.Println(token)
 			return nil
 		})
+	case "enroll-tokens":
+		return withStore(ctx, func(st *store.Store) error {
+			tokens, err := st.ListAllEnrollmentTokens(ctx)
+			if err != nil {
+				return err
+			}
+			tw := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+			fmt.Fprintln(tw, "ID\tSCOPE\tREGION\tUSES LEFT\tEXPIRES")
+			for _, t := range tokens {
+				scope := "shared"
+				if t.OrgID != nil {
+					scope = fmt.Sprintf("org %d", *t.OrgID)
+				}
+				fmt.Fprintf(tw, "%d\t%s\t%s\t%d\t%s\n", t.ID, scope, t.Region, t.UsesLeft, t.ExpiresAt.Format(time.RFC3339))
+			}
+			return tw.Flush()
+		})
+	case "revoke-token":
+		fs := flag.NewFlagSet("agent revoke-token", flag.ExitOnError)
+		id := fs.Int64("id", 0, "enrollment token ID (from enroll-tokens)")
+		fs.Parse(args[1:])
+		if *id <= 0 {
+			return errors.New("-id is required")
+		}
+		return withStore(ctx, func(st *store.Store) error { return st.DeleteEnrollmentTokenByID(ctx, *id) })
 	case "list":
 		return withStore(ctx, func(st *store.Store) error {
 			agents, err := st.ListAllAgents(ctx)

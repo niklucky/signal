@@ -32,6 +32,16 @@ Back up `SIGNAL_SECRET_KEY` somewhere safe. Without it, stored secret headers ca
 
 Application secrets stay in `/opt/signal/.env` on the host and never pass through GitHub. Workflows never run with secrets on pull requests from forks: CI uses `pull_request` (not `pull_request_target`), and deploys only run from the protected environment.
 
+## Releases
+
+`.github/workflows/release.yml` publishes binaries for the agent installer when a `v*` tag is pushed. Configure once under **Settings**:
+
+- **Rules → Rulesets → New tag ruleset**: target `v*`, restrict creation, update and deletion to maintainers. Without it, anyone with write access could tag unreviewed code.
+- **Environments → `release`**: add yourself as a required reviewer. Publishing and signing then wait for your approval.
+- **General → Releases → Enable immutable releases**: published assets can no longer be replaced, so the installer's checksum and attestation checks refer to fixed files.
+
+The workflow also refuses tags whose commit is not on `main`. Its build job runs read-only; only the publish job, which runs no repository code, gets release and signing permissions.
+
 ## Running agents
 
 Shared-pool agents on your own servers:
@@ -39,11 +49,11 @@ Shared-pool agents on your own servers:
 ```sh
 # on the Signal host: create a token (valid 24h, one agent)
 docker compose exec server signal-server agent enroll-token -region eu-central
-# on the agent server: run the printed command
-curl -fsSL https://signal.example.com/install-agent.sh | sudo sh -s -- --server https://signal.example.com --token sig_enroll_...
+# on the agent server: run the printed command and paste the token when prompted
+curl -fsSL --proto '=https' --tlsv1.2 https://signal.example.com/install-agent.sh | sudo sh -s -- --server https://signal.example.com
 ```
 
-Shared agents run every tenant's checks. Keep `--allow-private` off on them, and consider host-level egress filtering as defense in depth.
+Shared agents run every tenant's checks. Keep `--allow-private` off on them, and consider host-level egress filtering as defense in depth. List or revoke tokens with `signal-server agent enroll-tokens` and `signal-server agent revoke-token -id N`. If the agent host has an authenticated `gh` CLI, the installer also verifies the binary's build attestation; `--require-provenance` makes that mandatory.
 
 The installer downloads binaries from GitHub releases, so tag a release (`git tag v0.2.0 && git push --tags`) before the first install. Or with Docker and a manual token:
 

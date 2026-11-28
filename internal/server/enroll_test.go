@@ -2,9 +2,12 @@ package server_test
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"regexp"
 	"strings"
@@ -44,8 +47,11 @@ func TestEnrollment(t *testing.T) {
 	page, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
 	token := regexp.MustCompile(`sig_enroll_[A-Za-z0-9_-]+`).FindString(string(page))
-	if token == "" || !strings.Contains(string(page), "/install-agent.sh | sudo sh -s --") {
+	if token == "" || !strings.Contains(string(page), "/install-agent.sh") || !strings.Contains(string(page), "| sudo sh -s -- --server https://signal.test") {
 		t.Fatalf("install command not shown (status %d)", resp.StatusCode)
+	}
+	if cmd := page[:strings.Index(string(page), token)]; strings.Contains(string(cmd), "--token "+token) {
+		t.Fatal("the token must not be part of the install command")
 	}
 	if resp.Header.Get("Cache-Control") != "no-store" {
 		t.Fatal("page with token must not be cached")
@@ -129,6 +135,27 @@ func TestEnrollment(t *testing.T) {
 	resp.Body.Close()
 	if !strings.HasPrefix(string(script), "#!/bin/sh") || !strings.Contains(resp.Header.Get("Content-Type"), "shellscript") {
 		t.Fatalf("install script not served correctly: %s", resp.Header.Get("Content-Type"))
+	}
+}
+
+func TestInstallRequiresHTTPS(t *testing.T) {
+	e := setup(t)
+	key := make([]byte, 32)
+	rand.Read(key)
+	box, _ := secret.NewBox(base64.StdEncoding.EncodeToString(key))
+	plain, _ := server.New(server.Config{BaseURL: "http://signal.test", Version: "test"}, e.st, box)
+	ts := httptest.NewServer(plain.Handler())
+	defer ts.Close()
+	e2 := &env{st: e.st, srv: ts}
+	c, _ := e2.user(t, "hal@example.com")
+	resp, err := c.PostForm(ts.URL+"/agents/enroll-tokens", url.Values{"uses": {"1"}, "ttl": {"1h"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	page, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if strings.Contains(string(page), "sig_enroll_") || !strings.Contains(string(page), "needs an https://") {
+		t.Fatal("install command must not be generated for a plain-http base URL")
 	}
 }
 

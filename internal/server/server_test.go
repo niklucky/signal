@@ -36,7 +36,7 @@ func setup(t *testing.T) *env {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := server.New(server.Config{BaseURL: "http://test", Version: "test", RetentionDays: 30}, st, box)
+	s, err := server.New(server.Config{BaseURL: "https://signal.test", Version: "test", RetentionDays: 30}, st, box)
 	if err != nil {
 		t.Fatal(err)
 	}

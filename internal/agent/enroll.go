@@ -12,8 +12,10 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // DefaultCredentialsFile is where the installer keeps the agent's
@@ -28,23 +30,33 @@ type Enrollment struct {
 	Region     string `json:"region"`
 }
 
+var agentTokenRe = regexp.MustCompile(`^sig_agent_[A-Za-z0-9_-]{16,128}$`)
+
+// enrollClient never follows redirects: a 307/308 would replay the body,
+// including the token, to wherever the redirect points.
+var enrollClient = &http.Client{
+	Timeout: 30 * time.Second,
+	CheckRedirect: func(*http.Request, []*http.Request) error {
+		return errors.New("enrollment request was redirected; refusing to resend the token")
+	},
+}
+
 // Enroll exchanges a one-time enrollment token for a permanent agent token.
-func Enroll(ctx context.Context, serverURL, token, name, hostname, version string) (Enrollment, error) {
+// The server URL must use https unless allowHTTP is set (development).
+func Enroll(ctx context.Context, serverURL, token, name, hostname, version string, allowHTTP bool) (Enrollment, error) {
 	var e Enrollment
 	u, err := url.Parse(strings.TrimRight(serverURL, "/"))
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return e, fmt.Errorf("invalid server URL %q", serverURL)
+	if err != nil || u.Host == "" || (u.Scheme != "https" && !(allowHTTP && u.Scheme == "http")) {
+		return e, fmt.Errorf("invalid server URL %q: https:// is required", serverURL)
 	}
 	body, _ := json.Marshal(map[string]string{"token": token, "name": name, "hostname": hostname, "version": version})
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String()+"/api/agent/v1/enroll", bytes.NewReader(body))
 	if err != nil {
 		return e, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "signal-agent/"+version)
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := enrollClient.Do(req)
 	if err != nil {
 		return e, err
 	}
@@ -56,46 +68,89 @@ func Enroll(ctx context.Context, serverURL, token, name, hostname, version strin
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&e); err != nil {
 		return e, fmt.Errorf("decoding enrollment response: %w", err)
 	}
-	if e.AgentToken == "" {
-		return e, errors.New("server returned no agent token")
+	if !agentTokenRe.MatchString(e.AgentToken) {
+		return e, errors.New("server returned a malformed agent token")
 	}
 	return e, nil
 }
 
-// WriteCredentials atomically writes the server URL and agent token to path
-// with mode 0600. It refuses to replace an existing file unless force is set,
-// so re-running an installer cannot silently orphan an enrolled agent.
-func WriteCredentials(path, serverURL, token string, force bool) error {
+// CredentialsWriter stages a credentials file so that problems with the
+// destination surface before an enrollment token is spent.
+type CredentialsWriter struct {
+	path  string
+	force bool
+	tmp   *os.File
+}
+
+// StageCredentials checks the destination and creates a private (0600)
+// temporary file next to it. Call Commit after enrolling, or Abort.
+func StageCredentials(path string, force bool) (*CredentialsWriter, error) {
 	if !force {
 		if _, err := os.Stat(path); err == nil {
-			return fmt.Errorf("%s already exists (use --force to replace it)", path)
+			return nil, fmt.Errorf("%s already exists (use -force to replace it)", path)
 		}
 	}
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, ".agent.env.*")
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".agent.env.*")
 	if err != nil {
-		return err
+		return nil, fmt.Errorf("cannot write credentials next to %s: %w", path, err)
 	}
-	defer os.Remove(tmp.Name())
 	if err := tmp.Chmod(0o600); err != nil {
 		tmp.Close()
-		return err
+		os.Remove(tmp.Name())
+		return nil, err
+	}
+	return &CredentialsWriter{path: path, force: force, tmp: tmp}, nil
+}
+
+// Abort removes the staged file.
+func (c *CredentialsWriter) Abort() {
+	c.tmp.Close()
+	os.Remove(c.tmp.Name())
+}
+
+// Commit writes the credentials and publishes them atomically. Without
+// force it never replaces an existing file (link fails if the path exists),
+// so concurrent enrollments cannot overwrite each other.
+func (c *CredentialsWriter) Commit(serverURL, token string) error {
+	defer os.Remove(c.tmp.Name())
+	// One KEY=VALUE per line: values with line breaks or other control
+	// characters could inject extra settings into the file.
+	for _, v := range []string{serverURL, token} {
+		if strings.IndexFunc(v, unicode.IsControl) >= 0 {
+			c.tmp.Close()
+			return errors.New("refusing to write a credential containing control characters")
+		}
 	}
 	content := "# Written by signal-agent enroll. Keep private.\n" +
 		"SIGNAL_SERVER_URL=" + strings.TrimRight(serverURL, "/") + "\n" +
 		"SIGNAL_AGENT_TOKEN=" + token + "\n"
-	if _, err := tmp.WriteString(content); err != nil {
-		tmp.Close()
+	if _, err := c.tmp.WriteString(content); err != nil {
+		c.tmp.Close()
 		return err
 	}
-	if err := tmp.Sync(); err != nil {
-		tmp.Close()
+	if err := c.tmp.Sync(); err != nil {
+		c.tmp.Close()
 		return err
 	}
-	if err := tmp.Close(); err != nil {
+	if err := c.tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmp.Name(), path)
+	if c.force {
+		return os.Rename(c.tmp.Name(), c.path)
+	}
+	if err := os.Link(c.tmp.Name(), c.path); err != nil {
+		return fmt.Errorf("publishing %s: %w", c.path, err)
+	}
+	return nil
+}
+
+// WriteCredentials stages and commits in one step (no enrollment between).
+func WriteCredentials(path, serverURL, token string, force bool) error {
+	w, err := StageCredentials(path, force)
+	if err != nil {
+		return err
+	}
+	return w.Commit(serverURL, token)
 }
 
 // ReadCredentials parses a KEY=VALUE file. Blank lines and # comments are

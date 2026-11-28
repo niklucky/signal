@@ -104,7 +104,17 @@ func (s *Server) handleInstallScript(w http.ResponseWriter, r *http.Request) {
 	w.Write(web.InstallScript)
 }
 
+// installAllowed reports whether the root install command may be shown.
+func (s *Server) installAllowed() bool {
+	return strings.HasPrefix(s.cfg.BaseURL, "https://") || s.cfg.AllowHTTPInstall
+}
+
 func (s *Server) handleCreateEnrollToken(w http.ResponseWriter, r *http.Request) {
+	if !s.installAllowed() {
+		s.setFlash(w, "The installer needs an https:// SIGNAL_BASE_URL: it is piped into a root shell. Use a manual agent token instead.")
+		http.Redirect(w, r, "/agents", http.StatusSeeOther)
+		return
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, 4<<10)
 	if err := r.ParseForm(); err != nil {
 		http.Error(w, "bad request", http.StatusBadRequest)

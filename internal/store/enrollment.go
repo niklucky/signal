@@ -89,3 +89,32 @@ func (s *Store) DeleteExpiredEnrollmentTokens(ctx context.Context) error {
 	_, err := s.pool.Exec(ctx, `DELETE FROM enrollment_tokens WHERE uses_left = 0 OR expires_at <= now()`)
 	return err
 }
+
+// ListAllEnrollmentTokens returns every usable token, for the server CLI.
+func (s *Store) ListAllEnrollmentTokens(ctx context.Context) ([]EnrollmentToken, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, org_id, region, uses_left, expires_at, created_at FROM enrollment_tokens
+		WHERE uses_left > 0 AND expires_at > now() ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []EnrollmentToken
+	for rows.Next() {
+		var t EnrollmentToken
+		if err := rows.Scan(&t.ID, &t.OrgID, &t.Region, &t.UsesLeft, &t.ExpiresAt, &t.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+// DeleteEnrollmentTokenByID revokes any token, for the server CLI.
+func (s *Store) DeleteEnrollmentTokenByID(ctx context.Context, id int64) error {
+	tag, err := s.pool.Exec(ctx, `DELETE FROM enrollment_tokens WHERE id = $1`, id)
+	if err == nil && tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return err
+}

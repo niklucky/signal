@@ -48,12 +48,14 @@ Open http://127.0.0.1:8080, sign in and create a check. Agents pick up changes w
 On any Linux server with systemd (Debian/Ubuntu and similar), open **Agents → Install a private agent** in the UI. It creates an enrollment token and shows a one-line command:
 
 ```sh
-curl -fsSL https://signal.example.com/install-agent.sh | sudo sh -s -- \
-  --server https://signal.example.com --token sig_enroll_...
+curl -fsSL --proto '=https' --tlsv1.2 https://signal.example.com/install-agent.sh \
+  | sudo sh -s -- --server https://signal.example.com
 ```
 
+It prompts for the enrollment token, which never appears in the command line or shell history. For automation, use `--token-file`. The installer requires an `https://` server.
+
 The installer:
-- downloads the release binary and verifies its SHA-256 checksum;
+- downloads the release binary and verifies its SHA-256 checksum, and its build attestation when `gh` is available;
 - creates a `signal-agent` system user;
 - enrolls with the server, keeping the credentials in `/etc/signal-agent/agent.env` (readable only by root and the agent);
 - installs a hardened systemd unit.

@@ -35,7 +35,7 @@ Run configuration (environment, falling back to the credentials file):
   SIGNAL_LOG_LEVEL              debug, info, warn, error (default info)
 
 Enroll:
-  signal-agent enroll -server URL [-name NAME] [-out FILE] [-force]
+  signal-agent enroll -server URL [-name NAME] [-out FILE] [-force] [-insecure-http]
   The enrollment token is read from SIGNAL_ENROLL_TOKEN (preferred: it does
   not show up in the process list) or -token.
 `
@@ -119,11 +119,12 @@ func run() error {
 
 func enroll(args []string) error {
 	fs := flag.NewFlagSet("enroll", flag.ExitOnError)
-	server := fs.String("server", os.Getenv("SIGNAL_SERVER_URL"), "server URL")
+	server := fs.String("server", os.Getenv("SIGNAL_SERVER_URL"), "server URL (https://)")
 	token := fs.String("token", "", "enrollment token (prefer SIGNAL_ENROLL_TOKEN)")
 	name := fs.String("name", "", "agent name (default: hostname)")
 	out := fs.String("out", agent.DefaultCredentialsFile, "credentials file to write")
 	force := fs.Bool("force", false, "replace an existing credentials file")
+	insecureHTTP := fs.Bool("insecure-http", false, "allow an http:// server URL (development only)")
 	fs.Parse(args)
 	if *token == "" {
 		*token = os.Getenv("SIGNAL_ENROLL_TOKEN")
@@ -131,17 +132,19 @@ func enroll(args []string) error {
 	if *server == "" || *token == "" {
 		return errors.New("enroll needs -server and an enrollment token (SIGNAL_ENROLL_TOKEN or -token)")
 	}
-	if !*force {
-		if _, err := os.Stat(*out); err == nil {
-			return fmt.Errorf("%s already exists (use -force to replace it)", *out)
-		}
-	}
-	hostname, _ := os.Hostname()
-	e, err := agent.Enroll(context.Background(), *server, *token, *name, hostname, version)
+	// Stage the credentials file first: a missing or unwritable destination
+	// must fail before the server spends the token.
+	w, err := agent.StageCredentials(*out, *force)
 	if err != nil {
 		return err
 	}
-	if err := agent.WriteCredentials(*out, *server, e.AgentToken, *force); err != nil {
+	hostname, _ := os.Hostname()
+	e, err := agent.Enroll(context.Background(), *server, *token, *name, hostname, version, *insecureHTTP)
+	if err != nil {
+		w.Abort()
+		return err
+	}
+	if err := w.Commit(*server, e.AgentToken); err != nil {
 		return fmt.Errorf("enrolled as agent %d but could not save credentials: %w", e.AgentID, err)
 	}
 	region := e.Region

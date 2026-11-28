@@ -3,12 +3,13 @@
 
 {{with .Data.Notice.EnrollToken}}
 <article class="token-box">
-  <header><strong>Install command: copy it now</strong></header>
-  <p>Run this on a Linux server with systemd (Debian/Ubuntu). It installs the agent, enrolls it and starts it. The token is shown only once.</p>
-  <pre><code>curl -fsSL {{$.Data.BaseURL}}/install-agent.sh | sudo sh -s -- \
-  --server {{$.Data.BaseURL}} \
-  --token {{.}}</code></pre>
-  <p class="muted small">Add <code>--name fra-1</code> to set the agent's name (default: hostname). Add <code>--allow-private</code> only for private agents that should reach internal networks.</p>
+  <header><strong>Install command and enrollment token: copy them now</strong></header>
+  <p>On a Linux server with systemd (Debian/Ubuntu), run:</p>
+  <pre><code>curl -fsSL --proto '=https' --tlsv1.2 {{$.Data.BaseURL}}/install-agent.sh \
+  | sudo sh -s -- --server {{$.Data.BaseURL}}{{if $.Data.InsecureHTTP}} --insecure-http{{end}}</code></pre>
+  <p>When prompted, paste this enrollment token. It is shown only once and is not part of the command, so it never ends up in shell history or the process list:</p>
+  <pre><code>{{.}}</code></pre>
+  <p class="muted small">Automation: save the token in a root-only file and add <code>--token-file /path</code>. Options: <code>--name fra-1</code> (default: hostname), <code>--allow-private</code> (private agents that should reach internal networks), <code>--require-provenance</code> (require GitHub build attestation; needs the gh CLI).</p>
 </article>
 {{end}}
 
@@ -51,6 +52,9 @@
 <article>
   <header><strong>Install a private agent</strong></header>
   <p class="muted small">Creates an enrollment token and a one-line install command. Private agents run only your checks. Shared agents are managed by the instance operator.</p>
+  {{if not .Data.InstallOK}}
+  <p class="error small">The installer is disabled because SIGNAL_BASE_URL is not https:// (the script runs as root). Use a manual agent token below, or serve Signal over HTTPS.</p>
+  {{else}}
   <form method="post" action="/agents/enroll-tokens">
     <div class="grid">
       <label>Region
@@ -64,6 +68,7 @@
     </div>
     <button type="submit">Create install command</button>
   </form>
+  {{end}}
 
   {{if .Data.EnrollTokens}}
   <h5>Active enrollment tokens</h5>

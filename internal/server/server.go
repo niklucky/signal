@@ -27,9 +27,13 @@ type Config struct {
 	CookieSecure bool
 	// TrustProxy uses the right-most X-Forwarded-For entry as the client IP.
 	// Enable only behind a reverse proxy that sets it.
-	TrustProxy    bool
-	RetentionDays int
-	Version       string
+	TrustProxy bool
+	// AllowHTTPInstall shows the root install command even when BaseURL is
+	// plain http. Development only: the script would be piped into a root
+	// shell without transport security.
+	AllowHTTPInstall bool
+	RetentionDays    int
+	Version          string
 }
 
 // Server serves the UI and the agent API.

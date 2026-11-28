@@ -82,7 +82,7 @@ See [deploy/README.md](deploy/README.md). CI builds multi-arch images to `ghcr.i
 ## Roadmap
 
 1. ~~**M1**: HTTP/API checks, assertions, single/multi agent, UI, auth.~~
-2. **M2**: agent enrollment and install script (systemd), region selection per check, rollups and latency-by-region charts.
+2. **M2**: agent enrollment and install script (systemd), region selection per check, rollups and latency-by-region charts, paginated check assignment for agents.
 3. **M3**: browser checks with headless Chromium: JS errors, failed XHR/fetch, broken resources, DOM assertions, blank-page detection, Web Vitals, screenshot/HAR on failure.
 4. **M4**: invites and account management, alerting (Telegram, webhooks) with multi-region failure confirmation.
 

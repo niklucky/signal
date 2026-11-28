@@ -25,6 +25,7 @@ const (
 	maxResultsBody      = 8 << 20
 	maxErrorLen         = 2000
 	maxAssertionResults = check.MaxAssertions + 1
+	assignmentWarnBytes = 8 << 20
 )
 
 // ChecksResponse is the body of GET /api/agent/v1/checks.
@@ -101,6 +102,11 @@ func (s *Server) handleAgentChecks(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		s.serverError(w, r, err)
 		return
+	}
+	// Agents reject check lists over 16 MiB. Pagination is planned for M2;
+	// until then, warn well before the limit.
+	if len(body) > assignmentWarnBytes {
+		slog.Warn("agent check list is approaching the 16 MiB agent limit", "agent_id", a.ID, "bytes", len(body), "checks", len(resp.Checks))
 	}
 	sum := sha256.Sum256(body)
 	etag := `"` + hex.EncodeToString(sum[:16]) + `"`

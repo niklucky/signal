@@ -12,10 +12,11 @@ import (
 // previous hour), consumes hours marked dirty by late results, and advances
 // the backfill of older raw history by one day.
 const (
-	rollupEvery  = 5 * time.Minute
-	rollupRecent = 2 * time.Hour
-	dirtyBatch   = 1000
-	backfillStep = 24 * time.Hour
+	rollupEvery          = 5 * time.Minute
+	rollupRecent         = 2 * time.Hour
+	dirtyBatch           = 1000
+	backfillStep         = 24 * time.Hour
+	backfillStepsPerTick = 7
 )
 
 // RunJobs runs periodic maintenance until ctx is cancelled.
@@ -71,10 +72,18 @@ func (s *Server) rollup(ctx context.Context, now time.Time) {
 	} else if n > 0 {
 		slog.Debug("rolled up late results", "hours", n)
 	}
-	if more, err := s.store.BackfillStep(ctx, backfillStep, cutoff, recentFrom); err != nil {
-		slog.Error("rollup backfill failed", "err", err)
-	} else if more {
-		slog.Info("backfilling rollups from raw history")
+	// Up to a week per tick: the initial backfill finishes within hours, and
+	// a gap after downtime is closed on the next tick.
+	for range backfillStepsPerTick {
+		more, err := s.store.BackfillStep(ctx, backfillStep, cutoff, recentFrom)
+		if err != nil {
+			slog.Error("rollup backfill failed", "err", err)
+			break
+		}
+		if !more {
+			break
+		}
+		slog.Debug("backfilled rollups", "step", backfillStep)
 	}
 }
 

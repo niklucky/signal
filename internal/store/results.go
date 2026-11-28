@@ -46,6 +46,7 @@ func (s *Store) InsertResults(ctx context.Context, a Agent, results []check.Resu
 			SELECT c.id, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15
 			FROM checks c WHERE c.id = $1 AND ($16::bigint IS NULL OR c.org_id = $16)
 			  AND (cardinality(c.regions) = 0 OR $17::text = ANY (c.regions))
+			  AND $3 >= `+prunedBeforeSQL+` -- hours already pruned keep their archived rollups
 			FOR KEY SHARE OF c -- skip checks being deleted instead of failing the FK and the batch
 			ON CONFLICT (agent_id, run_id) DO NOTHING
 			RETURNING check_id, agent_id, started_at

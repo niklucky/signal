@@ -61,6 +61,10 @@ WHERE (h.runs, h.ok_runs, h.avg_ms, h.dns_ms, h.connect_ms, h.tls_ms, h.ttfb_ms,
 // [from, to), never earlier than notBefore (the raw-retention boundary:
 // older hours are pruned and must keep the rollups computed before).
 func (s *Store) RollupWindow(ctx context.Context, from, to, notBefore time.Time) (int64, error) {
+	notBefore, err := s.floor(ctx, notBefore)
+	if err != nil {
+		return 0, err
+	}
 	if from.Before(notBefore) {
 		from = notBefore
 	}
@@ -84,8 +88,12 @@ func (s *Store) RollupWindow(ctx context.Context, from, to, notBefore time.Time)
 // returns how many marks it consumed. Marks for hours before notBefore are
 // dropped without rolling up (see RollupWindow).
 func (s *Store) RollupDirty(ctx context.Context, limit int, notBefore time.Time) (int64, error) {
+	notBefore, err := s.floor(ctx, notBefore)
+	if err != nil {
+		return 0, err
+	}
 	var consumed int64
-	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `
 			DELETE FROM rollup_dirty WHERE (check_id, agent_id, hour) IN (
 				SELECT check_id, agent_id, hour FROM rollup_dirty ORDER BY hour LIMIT $1 FOR UPDATE SKIP LOCKED)
@@ -125,14 +133,45 @@ func (s *Store) RollupDirty(ctx context.Context, limit int, notBefore time.Time)
 	return consumed, err
 }
 
-const backfillKey = "backfill_cursor"
+// rollup_state keys.
+const (
+	backfillKey     = "backfill_cursor"
+	backfillDoneKey = "backfill_done"
+	// prunedKey is the persisted raw-pruning boundary: raw hours before it
+	// may be partially or fully deleted, so they are never re-rolled and new
+	// results for them are not accepted. It only moves forward.
+	prunedKey = "pruned_before"
+)
+
+// prunedBeforeSQL evaluates to the pruning boundary (or -infinity).
+const prunedBeforeSQL = `coalesce((SELECT value FROM rollup_state WHERE key = 'pruned_before'), '-infinity'::timestamptz)`
+
+// floor returns the later of notBefore and the persisted pruning boundary.
+func (s *Store) floor(ctx context.Context, notBefore time.Time) (time.Time, error) {
+	var pruned time.Time
+	err := s.pool.QueryRow(ctx, `SELECT value FROM rollup_state WHERE key = $1`, prunedKey).Scan(&pruned)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return notBefore, nil
+	}
+	if err != nil {
+		return notBefore, err
+	}
+	if pruned.After(notBefore) {
+		return pruned, nil
+	}
+	return notBefore, nil
+}
 
 // BackfillStep rolls up one more slice of raw history that predates the
 // recent window (e.g. results stored before rollups existed), oldest first,
 // and records progress. It returns false once caught up with until.
 func (s *Store) BackfillStep(ctx context.Context, step time.Duration, notBefore, until time.Time) (bool, error) {
+	notBefore, err := s.floor(ctx, notBefore)
+	if err != nil {
+		return false, err
+	}
 	var cursor time.Time
-	err := s.pool.QueryRow(ctx, `SELECT value FROM rollup_state WHERE key = $1`, backfillKey).Scan(&cursor)
+	err = s.pool.QueryRow(ctx, `SELECT value FROM rollup_state WHERE key = $1`, backfillKey).Scan(&cursor)
 	if errors.Is(err, pgx.ErrNoRows) {
 		// Start at the oldest raw result actually present.
 		var oldest *time.Time
@@ -151,9 +190,11 @@ func (s *Store) BackfillStep(ctx context.Context, step time.Duration, notBefore,
 		cursor = notBefore
 	}
 	if !cursor.Before(until) {
-		if errors.Is(err, pgx.ErrNoRows) {
-			_, err = s.pool.Exec(ctx, `INSERT INTO rollup_state (key, value) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING`, backfillKey, until)
-		}
+		// Caught up: record the cursor (first run) and that the initial
+		// backfill completed, which long-range views wait for once.
+		_, err = s.pool.Exec(ctx, `
+			INSERT INTO rollup_state (key, value) VALUES ($1, $2), ($3, now())
+			ON CONFLICT (key) DO NOTHING`, backfillKey, until, backfillDoneKey)
 		return false, err
 	}
 	end := cursor.Add(step)
@@ -169,36 +210,48 @@ func (s *Store) BackfillStep(ctx context.Context, step time.Duration, notBefore,
 	return true, err
 }
 
-// BackfillComplete reports whether rollups cover the retained raw history,
-// i.e. long-range views can be served from rollups.
-func (s *Store) BackfillComplete(ctx context.Context, recentFrom time.Time) (bool, error) {
-	var cursor time.Time
-	err := s.pool.QueryRow(ctx, `SELECT value FROM rollup_state WHERE key = $1`, backfillKey).Scan(&cursor)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	// The cursor trails the moving recent window by up to one tick.
-	return !cursor.Before(recentFrom.Add(-time.Hour)), nil
+// BackfillComplete reports whether the initial backfill of raw history has
+// completed. It stays true afterwards: if the worker later falls behind, it
+// catches up within a few ticks, and switching long ranges back to raw
+// would hide history older than raw retention.
+func (s *Store) BackfillComplete(ctx context.Context) (bool, error) {
+	var exists bool
+	err := s.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM rollup_state WHERE key = $1)`, backfillDoneKey).Scan(&exists)
+	return exists, err
 }
 
-// FinalizeBefore rolls up every raw hour before boundary from raw results
-// and drops dirty marks for those hours, so the caller can prune them.
-// Callers must not prune if it returns an error.
+// FinalizeBefore prepares pruning raw results before boundary: it rolls up
+// the not-yet-pruned hours below boundary from raw, then persists boundary
+// as the pruning boundary (before anything is deleted) and drops dirty
+// marks below it. Hours below the previous boundary are never re-rolled, so
+// retrying after an interrupted delete cannot overwrite complete rollups
+// with partial ones. Callers prune only if it returns nil.
 func (s *Store) FinalizeBefore(ctx context.Context, boundary time.Time) error {
-	var oldest *time.Time
-	if err := s.pool.QueryRow(ctx, `SELECT min(started_at) FROM results WHERE started_at < $1`, boundary).Scan(&oldest); err != nil {
+	floor, err := s.floor(ctx, time.Time{})
+	if err != nil {
 		return err
 	}
-	if oldest != nil {
-		if _, err := s.RollupWindow(ctx, *oldest, boundary, time.Time{}); err != nil {
+	if floor.Before(boundary) {
+		var oldest *time.Time
+		if err := s.pool.QueryRow(ctx, `SELECT min(started_at) FROM results WHERE started_at >= $1 AND started_at < $2`,
+			floor, boundary).Scan(&oldest); err != nil {
 			return err
 		}
+		if oldest != nil {
+			if _, err := s.RollupWindow(ctx, *oldest, boundary, floor); err != nil {
+				return err
+			}
+		}
 	}
-	_, err := s.pool.Exec(ctx, `DELETE FROM rollup_dirty WHERE hour < $1`, boundary)
-	return err
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO rollup_state (key, value) VALUES ($1, $2)
+			ON CONFLICT (key) DO UPDATE SET value = greatest(rollup_state.value, EXCLUDED.value)`, prunedKey, boundary); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `DELETE FROM rollup_dirty WHERE hour < $1`, boundary)
+		return err
+	})
 }
 
 // DeleteRollupsBefore removes hourly rollups older than a time.

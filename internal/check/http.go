@@ -85,9 +85,10 @@ func runHTTP(ctx context.Context, s *Spec, opts RunOptions) Result {
 	if !opts.AllowPrivate {
 		dialer.Control = publicOnlyControl
 	}
+	var t phaseTimer
 	transport := &http.Transport{
 		Proxy:                  nil, // never route through an env proxy: the guard must see the real target
-		DialContext:            dialer.DialContext,
+		DialContext:            t.dial(dialer.DialContext),
 		TLSHandshakeTimeout:    timeout,
 		ResponseHeaderTimeout:  timeout,
 		DisableKeepAlives:      true, // fresh connection each run so timings include DNS/TCP/TLS
@@ -122,7 +123,6 @@ func runHTTP(ctx context.Context, s *Spec, opts RunOptions) Result {
 		},
 	}
 
-	var t phaseTimer
 	req = req.WithContext(httptrace.WithClientTrace(ctx, t.trace()))
 
 	start := time.Now()
@@ -243,7 +243,7 @@ func isTimeout(err error) bool {
 type phaseTimer struct {
 	mu                      sync.Mutex
 	start                   time.Time
-	dnsStart, connStart     time.Time
+	dnsStart                time.Time
 	tlsStart, firstByte     time.Time
 	dnsSum, connSum, tlsSum time.Duration
 }
@@ -261,21 +261,7 @@ func (t *phaseTimer) trace() *httptrace.ClientTrace {
 		},
 		// Happy Eyeballs may race several dials: the dial phase runs from
 		// the first attempt to the winning connection.
-		ConnectStart: func(string, string) {
-			t.mu.Lock()
-			if t.connStart.IsZero() {
-				t.connStart = now()
-			}
-			t.mu.Unlock()
-		},
-		ConnectDone: func(_, _ string, err error) {
-			t.mu.Lock()
-			if err == nil && !t.connStart.IsZero() {
-				t.connSum += now().Sub(t.connStart)
-				t.connStart = time.Time{} // next hop starts fresh; late losers are ignored
-			}
-			t.mu.Unlock()
-		},
+
 		TLSHandshakeStart: func() { t.mu.Lock(); t.tlsStart = now(); t.mu.Unlock() },
 		TLSHandshakeDone: func(_ tls.ConnectionState, err error) {
 			t.mu.Lock()
@@ -285,6 +271,27 @@ func (t *phaseTimer) trace() *httptrace.ClientTrace {
 			t.mu.Unlock()
 		},
 		GotFirstResponseByte: func() { t.mu.Lock(); t.firstByte = now(); t.mu.Unlock() },
+	}
+}
+
+// dial wraps a DialContext so that connect time is measured per dial call:
+// from the call to the winning connection, minus the DNS time inside it.
+// Scoping it to the call means late Happy Eyeballs callbacks from a losing
+// attempt cannot leak into another hop.
+func (t *phaseTimer) dial(d func(ctx context.Context, network, addr string) (net.Conn, error)) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		t.mu.Lock()
+		dnsBefore := t.dnsSum
+		t.mu.Unlock()
+		start := time.Now()
+		conn, err := d(ctx, network, addr)
+		if err == nil {
+			elapsed := time.Since(start)
+			t.mu.Lock()
+			t.connSum += max(0, elapsed-(t.dnsSum-dnsBefore))
+			t.mu.Unlock()
+		}
+		return conn, err
 	}
 }
 

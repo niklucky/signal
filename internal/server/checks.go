@@ -460,7 +460,7 @@ func (s *Server) rollupsReady(ctx context.Context, d time.Duration) (bool, error
 	if !useRollups(d) {
 		return false, nil
 	}
-	return s.store.BackfillComplete(ctx, store.HourStart(time.Now().Add(-rollupRecent)))
+	return s.store.BackfillComplete(ctx)
 }
 
 func parseRange(r *http.Request) (string, time.Duration) {

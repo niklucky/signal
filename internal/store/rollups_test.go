@@ -308,3 +308,77 @@ func TestRollupEdgeCases(t *testing.T) {
 		t.Fatal("status should be unknown after raw retention removed every result")
 	}
 }
+
+// TestPruningBoundary: once an hour is finalized for pruning it is never
+// re-rolled (an interrupted delete cannot lower its counts), and uploads for
+// it are refused even if retention is raised later.
+func TestPruningBoundary(t *testing.T) {
+	f := newFixture(t)
+	st, ctx := f.st, context.Background()
+	hour := store.HourStart(time.Now()).Add(-10 * time.Hour)
+	for i := range 4 {
+		testdb.Exec(t, `INSERT INTO results (check_id, agent_id, started_at, ok, total_ms) VALUES ($1, $2, $3, true, 100)`,
+			f.check.ID, f.eu.ID, hour.Add(time.Duration(i)*time.Minute))
+	}
+	boundary := hour.Add(time.Hour)
+	if err := st.FinalizeBefore(ctx, boundary); err != nil {
+		t.Fatal(err)
+	}
+	count := func() int64 {
+		a, _ := st.CheckStatsHourly(ctx, f.org.ID, f.check.ID, hour)
+		if len(a) == 0 {
+			return 0
+		}
+		return a[0].Count
+	}
+	if count() != 4 {
+		t.Fatalf("finalized rollup has %d runs, want 4", count())
+	}
+	// Interrupted delete: half the hour is gone, then cleanup retries.
+	testdb.Exec(t, `DELETE FROM results WHERE started_at < $1`, hour.Add(2*time.Minute))
+	if err := st.FinalizeBefore(ctx, boundary); err != nil {
+		t.Fatal(err)
+	}
+	st.RollupWindow(ctx, hour, time.Now(), time.Time{})
+	if count() != 4 {
+		t.Fatalf("retry overwrote the archived rollup: %d runs", count())
+	}
+	// A late upload for a pruned hour is refused (e.g. after raising retention).
+	if n, _ := st.InsertResults(ctx, f.eu, []check.Result{f.res(hour.Add(30*time.Minute), true, 100)}); n != 0 {
+		t.Fatalf("upload for a pruned hour stored %d rows", n)
+	}
+	st.RollupDirty(ctx, 10, time.Time{})
+	if count() != 4 {
+		t.Fatalf("archived rollup changed: %d runs", count())
+	}
+}
+
+// TestBackfillCompleteIsSticky: once the initial backfill has completed,
+// long ranges stay on rollups even if the cursor falls behind later.
+func TestBackfillCompleteIsSticky(t *testing.T) {
+	f := newFixture(t)
+	st, ctx := f.st, context.Background()
+	recent := store.HourStart(time.Now()).Add(-2 * time.Hour)
+	if done, _ := st.BackfillComplete(ctx); done {
+		t.Fatal("fresh database should not report a completed backfill")
+	}
+	for {
+		more, err := st.BackfillStep(ctx, 24*time.Hour, time.Time{}, recent)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !more {
+			break
+		}
+	}
+	if done, _ := st.BackfillComplete(ctx); !done {
+		t.Fatal("backfill should be complete")
+	}
+	// Days later, the cursor lags (e.g. after downtime): still complete.
+	if more, _ := st.BackfillStep(ctx, time.Hour, time.Time{}, recent.Add(72*time.Hour)); !more {
+		t.Fatal("cursor should have work to catch up")
+	}
+	if done, _ := st.BackfillComplete(ctx); !done {
+		t.Fatal("completed backfill must stay complete while catching up")
+	}
+}

@@ -80,38 +80,64 @@ type CredentialsWriter struct {
 	path  string
 	force bool
 	tmp   *os.File
+	lock  *os.File
 }
 
-// StageCredentials checks the destination and creates a private (0600)
-// temporary file next to it. Call Commit after enrolling, or Abort.
+// StageCredentials claims the destination and creates a private (0600)
+// temporary file next to it. It holds an exclusive lock on "<path>.lock"
+// until Commit or Abort, so concurrent enrollments for the same file fail
+// before either spends a token. Call Commit after enrolling, or Abort.
 func StageCredentials(path string, force bool) (*CredentialsWriter, error) {
-	if !force {
-		if _, err := os.Stat(path); err == nil {
-			return nil, fmt.Errorf("%s already exists (use -force to replace it)", path)
+	lock, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("cannot write credentials next to %s: %w", path, err)
+	}
+	if err := tryLock(lock); err != nil {
+		lock.Close()
+		return nil, fmt.Errorf("another enrollment for %s is in progress", path)
+	}
+	fail := func(err error) (*CredentialsWriter, error) {
+		unlock(lock)
+		return nil, err
+	}
+	// Lstat: a dangling symlink at the destination counts as existing.
+	if _, err := os.Lstat(path); err == nil {
+		if !force {
+			return fail(fmt.Errorf("%s already exists (use -force to replace it)", path))
 		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fail(fmt.Errorf("checking %s: %w", path, err))
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".agent.env.*")
 	if err != nil {
-		return nil, fmt.Errorf("cannot write credentials next to %s: %w", path, err)
+		return fail(fmt.Errorf("cannot write credentials next to %s: %w", path, err))
 	}
 	if err := tmp.Chmod(0o600); err != nil {
 		tmp.Close()
 		os.Remove(tmp.Name())
-		return nil, err
+		return fail(err)
 	}
-	return &CredentialsWriter{path: path, force: force, tmp: tmp}, nil
+	return &CredentialsWriter{path: path, force: force, tmp: tmp, lock: lock}, nil
 }
 
-// Abort removes the staged file.
+// Abort removes the staged file and releases the lock.
 func (c *CredentialsWriter) Abort() {
 	c.tmp.Close()
 	os.Remove(c.tmp.Name())
+	unlock(c.lock)
+}
+
+func unlock(f *os.File) {
+	releaseLock(f)
+	f.Close()
+	os.Remove(f.Name())
 }
 
 // Commit writes the credentials and publishes them atomically. Without
 // force it never replaces an existing file (link fails if the path exists),
 // so concurrent enrollments cannot overwrite each other.
 func (c *CredentialsWriter) Commit(serverURL, token string) error {
+	defer unlock(c.lock)
 	defer os.Remove(c.tmp.Name())
 	// One KEY=VALUE per line: values with line breaks or other control
 	// characters could inject extra settings into the file.

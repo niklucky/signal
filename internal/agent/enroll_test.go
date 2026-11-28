@@ -88,22 +88,28 @@ func TestStageCredentials(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	w2, err := StageCredentials(path, false) // concurrent enrollment
-	if err != nil {
-		t.Fatal(err)
+	// A concurrent enrollment for the same file fails before spending a token.
+	if _, err := StageCredentials(path, false); err == nil {
+		t.Fatal("concurrent staging should fail while the first holds the lock")
 	}
 	if err := w1.Commit("https://a", "sig_agent_1"); err != nil {
 		t.Fatal(err)
 	}
-	if err := w2.Commit("https://b", "sig_agent_2"); err == nil {
-		t.Fatal("second commit must not replace the first without force")
-	}
 	got, _ := ReadCredentials(path)
 	if got["SIGNAL_AGENT_TOKEN"] != "sig_agent_1" {
-		t.Fatalf("first credentials overwritten: %v", got)
+		t.Fatalf("credentials: %v", got)
+	}
+	if _, err := StageCredentials(path, false); err == nil {
+		t.Fatal("existing credentials must not be staged over without force")
 	}
 	if entries, _ := os.ReadDir(dir); len(entries) != 1 {
-		t.Fatalf("staging files left behind: %d entries", len(entries))
+		t.Fatalf("staging or lock files left behind: %d entries", len(entries))
+	}
+	// A dangling symlink at the destination is rejected up front.
+	link := filepath.Join(dir, "dangling.env")
+	os.Symlink(filepath.Join(dir, "nowhere"), link)
+	if _, err := StageCredentials(link, false); err == nil {
+		t.Fatal("dangling symlink accepted")
 	}
 }
 

@@ -94,7 +94,9 @@ uninstall() {
 	systemctl daemon-reload
 	# Only remove the account if this installer created it.
 	if [ -f "$USER_MARKER" ] && id "$USER_NAME" >/dev/null 2>&1; then
-		userdel "$USER_NAME" 2>/dev/null || true
+		if ! userdel "$USER_NAME"; then
+			die "could not remove user $USER_NAME; rerun --uninstall after fixing that"
+		fi
 	fi
 	rm -rf "$STATE_DIR"
 	info "Removed. Delete the agent on the server's Agents page as well."
@@ -111,12 +113,15 @@ aarch64 | arm64) ARCH="arm64" ;;
 *) die "unsupported architecture: $(uname -m)" ;;
 esac
 
-if [ "$VERSION" = "latest" ]; then
-	BASE="https://github.com/$REPO/releases/latest/download"
-elif printf '%s\n' "$VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$'; then
-	# Strict semver: no '/' or '..', so the URL cannot leave this repository.
-	BASE="https://github.com/$REPO/releases/download/$VERSION"
-else
+# Release tags: the same grammar as .github/workflows/release.yml.
+TAG_RE='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$'
+valid_tag() {
+	case "$1" in
+	*[!0-9A-Za-z.-]* | "") return 1 ;; # one line, no '/', no spaces
+	esac
+	printf '%s\n' "$1" | grep -Eq "$TAG_RE"
+}
+if [ "$VERSION" != "latest" ] && ! valid_tag "$VERSION"; then
 	die "invalid --version: $VERSION (expected latest or vX.Y.Z)"
 fi
 
@@ -132,11 +137,18 @@ if [ "$MODE" = "install" ]; then
 		[ -f "$TOKEN_FILE" ] || die "--token-file: $TOKEN_FILE not found"
 		TOKEN="$(tr -d ' \r\n' <"$TOKEN_FILE")"
 	elif [ -z "$TOKEN" ]; then
-		[ -r /dev/tty ] || die "no terminal to prompt for the token; use --token-file"
+		# [ -r /dev/tty ] can succeed without a controlling terminal; opening
+		# it is the real test.
+		(: </dev/tty) 2>/dev/null || die "no terminal to prompt for the token; use --token-file"
+		TTY_STATE="$(stty -g </dev/tty)" || die "cannot read terminal settings; use --token-file"
+		restore_tty() { stty "$TTY_STATE" </dev/tty 2>/dev/null || true; }
+		trap 'restore_tty' EXIT
+		trap 'restore_tty; exit 130' INT TERM
+		stty -echo </dev/tty || die "cannot disable terminal echo; use --token-file"
 		printf "Enrollment token (from the Agents page): " >/dev/tty
-		stty -echo </dev/tty 2>/dev/null || true
 		read -r TOKEN </dev/tty || true
-		stty echo </dev/tty 2>/dev/null || true
+		restore_tty
+		trap - EXIT INT TERM
 		printf "\n" >/dev/tty
 	fi
 	case "$TOKEN" in sig_enroll_*) ;; *) die "expected an enrollment token (sig_enroll_...)" ;; esac
@@ -163,6 +175,29 @@ trap 'rm -rf "$TMP"' EXIT
 trap 'exit 130' INT TERM # exit (running the EXIT trap) instead of continuing
 
 ASSET="signal-agent-linux-$ARCH"
+
+# Resolve "latest" to one concrete tag, so the binary, its checksum and its
+# provenance all refer to the same release.
+resolve_latest() {
+	url=""
+	if command -v curl >/dev/null 2>&1; then
+		url="$(curl -fsSI --proto '=https' --tlsv1.2 -o /dev/null -w '%{redirect_url}' "https://github.com/$REPO/releases/latest")" || return 1
+	else
+		url="$(wget -q --https-only --max-redirect=0 -S -O /dev/null "https://github.com/$REPO/releases/latest" 2>&1 | awk '/^  Location: /{print $2}' | tr -d '\r')"
+	fi
+	case "$url" in
+	*/releases/tag/*) printf '%s\n' "${url##*/tag/}" ;;
+	*) return 1 ;; # no published release yet
+	esac
+}
+if [ -z "$LOCAL_BINARY" ]; then
+	if [ "$VERSION" = "latest" ]; then
+		VERSION="$(resolve_latest)" || die "could not find a published release of $REPO (none yet, or GitHub unreachable)"
+		valid_tag "$VERSION" || die "latest release resolved to an unexpected tag: $VERSION"
+	fi
+	BASE="https://github.com/$REPO/releases/download/$VERSION"
+fi
+
 if [ -n "$LOCAL_BINARY" ]; then
 	[ -f "$LOCAL_BINARY" ] || die "--binary: $LOCAL_BINARY not found"
 	[ "$REQUIRE_PROVENANCE" = "false" ] || die "--require-provenance cannot verify a local --binary"
@@ -189,7 +224,8 @@ else
 	if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
 		info "Verifying build provenance"
 		gh attestation verify "$TMP/$ASSET" --repo "$REPO" \
-			--signer-workflow "$REPO/.github/workflows/release.yml" >/dev/null ||
+			--signer-workflow "$REPO/.github/workflows/release.yml" \
+			--source-ref "refs/tags/$VERSION" >/dev/null ||
 			die "build provenance verification failed for $ASSET"
 	elif [ "$REQUIRE_PROVENANCE" = "true" ]; then
 		die "--require-provenance needs an authenticated gh CLI (gh auth login)"
@@ -204,9 +240,10 @@ info "Installed $("$BIN" version) to $BIN"
 # Service account: created and owned by this installer, never reused.
 if ! id "$USER_NAME" >/dev/null 2>&1; then
 	info "Creating system user $USER_NAME"
-	useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$USER_NAME"
+	# Write the marker first: an interrupted run then still owns the account.
 	install -d -m 0700 "$STATE_DIR"
 	echo "$USER_NAME" >"$USER_MARKER"
+	useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$USER_NAME"
 elif [ ! -f "$USER_MARKER" ]; then
 	die "user $USER_NAME exists but was not created by this installer"
 fi
@@ -216,7 +253,9 @@ install -d -m 0750 -o root -g "$USER_NAME" "$CONF_DIR"
 # It is recorded in the installer state so it survives a missing unit file.
 if [ -z "$ALLOW_PRIVATE" ]; then
 	ALLOW_PRIVATE="false"
-	if [ -f "$PRIVATE_SETTING" ]; then
+	if [ "$MODE" != "upgrade" ]; then
+		: # a new install never inherits a previous attempt's setting
+	elif [ -f "$PRIVATE_SETTING" ]; then
 		[ "$(cat "$PRIVATE_SETTING")" = "true" ] && ALLOW_PRIVATE="true"
 	elif [ -f "$UNIT" ] && grep -q '^Environment=SIGNAL_ALLOW_PRIVATE_TARGETS=true$' "$UNIT"; then
 		ALLOW_PRIVATE="true"
@@ -284,9 +323,11 @@ if [ "$MODE" = "install" ]; then
 	# The token goes through the environment, not argv.
 	SIGNAL_ENROLL_TOKEN="$TOKEN" "$BIN" enroll "$@"
 	TOKEN=""
-	chown root:"$USER_NAME" "$CRED_FILE"
-	chmod 0640 "$CRED_FILE"
 fi
+
+# In both modes: an interrupted install may have left root-only credentials.
+chown root:"$USER_NAME" "$CRED_FILE"
+chmod 0640 "$CRED_FILE"
 
 systemctl enable signal-agent.service >/dev/null
 systemctl restart signal-agent.service

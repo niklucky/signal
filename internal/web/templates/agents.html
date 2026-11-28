@@ -5,8 +5,14 @@
 <article class="token-box">
   <header><strong>Install command and enrollment token: copy them now</strong></header>
   <p>On a Linux server with systemd (Debian/Ubuntu), run:</p>
+  {{if $.Data.InsecureHTTP}}
+  <p class="error small">Development mode (SIGNAL_ALLOW_HTTP_INSTALL): this downloads and runs a root script over plain HTTP. Never use it outside a trusted network.</p>
+  <pre><code>curl -fsSL {{$.Data.BaseURL}}/install-agent.sh \
+  | sudo sh -s -- --server {{$.Data.BaseURL}} --insecure-http</code></pre>
+  {{else}}
   <pre><code>curl -fsSL --proto '=https' --tlsv1.2 {{$.Data.BaseURL}}/install-agent.sh \
-  | sudo sh -s -- --server {{$.Data.BaseURL}}{{if $.Data.InsecureHTTP}} --insecure-http{{end}}</code></pre>
+  | sudo sh -s -- --server {{$.Data.BaseURL}}</code></pre>
+  {{end}}
   <p>When prompted, paste this enrollment token. It is shown only once and is not part of the command, so it never ends up in shell history or the process list:</p>
   <pre><code>{{.}}</code></pre>
   <p class="muted small">Automation: save the token in a root-only file and add <code>--token-file /path</code>. Options: <code>--name fra-1</code> (default: hostname), <code>--allow-private</code> (private agents that should reach internal networks), <code>--require-provenance</code> (require GitHub build attestation; needs the gh CLI).</p>

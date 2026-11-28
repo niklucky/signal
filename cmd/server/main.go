@@ -334,7 +334,15 @@ func agentCmd(ctx context.Context, args []string) error {
 			base := strings.TrimRight(env("SIGNAL_BASE_URL", "https://signal.example.com"), "/")
 			fmt.Fprintf(os.Stderr, "enrollment token %d for %s, %d use(s), expires %s (revoke: signal-server agent revoke-token -id %d)\n\n",
 				t.ID, scope, t.UsesLeft, t.ExpiresAt.Format(time.RFC3339), t.ID)
-			fmt.Fprintf(os.Stderr, "Install (paste the token when prompted):\n  curl -fsSL --proto '=https' --tlsv1.2 %s/install-agent.sh | sudo sh -s -- --server %s\n\nToken:\n", base, base)
+			switch {
+			case strings.HasPrefix(base, "https://"):
+				fmt.Fprintf(os.Stderr, "Install (paste the token when prompted):\n  curl -fsSL --proto '=https' --tlsv1.2 %s/install-agent.sh | sudo sh -s -- --server %s\n\n", base, base)
+			case envBool("SIGNAL_ALLOW_HTTP_INSTALL", false):
+				fmt.Fprintf(os.Stderr, "Development install over plain HTTP (trusted networks only):\n  curl -fsSL %s/install-agent.sh | sudo sh -s -- --server %s --insecure-http\n\n", base, base)
+			default:
+				fmt.Fprintf(os.Stderr, "No install command: SIGNAL_BASE_URL is not https:// (the installer runs as root).\n\n")
+			}
+			fmt.Fprint(os.Stderr, "Token:\n")
 			fmt.Println(token)
 			return nil
 		})

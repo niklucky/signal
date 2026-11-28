@@ -67,6 +67,9 @@ type headerRow struct {
 	Name, Value string
 	Secret      bool
 	HasStored   bool // a secret value is stored and will be kept if left empty
+	// Ref identifies the saved header this row came from (its index in the
+	// saved check), so a blank secret row keeps exactly that row's value.
+	Ref string
 }
 
 type checkForm struct {
@@ -153,8 +156,8 @@ func formFromCheck(c store.Check) checkForm {
 		FollowRedirects: c.Config.FollowRedirects, Enabled: c.Enabled, Body: c.Config.Body,
 		Assertions: c.Config.Assertions, Regions: c.Regions,
 	}
-	for _, h := range c.Config.Headers {
-		row := headerRow{Name: h.Name, Secret: h.Secret}
+	for i, h := range c.Config.Headers {
+		row := headerRow{Name: h.Name, Secret: h.Secret, Ref: strconv.Itoa(i)}
 		if h.Secret {
 			row.HasStored = true // never send secret values back to the browser
 		} else {
@@ -195,21 +198,27 @@ func (s *Server) parseCheckForm(r *http.Request, existing *store.Check) (checkFo
 		problems = append(problems, "name is too long")
 	}
 
-	// lower(name) -> saved encrypted values, in order. Each blank secret
-	// row consumes one saved occurrence, so blank rows can keep existing
-	// secrets but never duplicate them.
-	stored := map[string][]string{}
 	if existing != nil {
 		f.ID = existing.ID
-		for _, h := range existing.Config.Headers {
-			if h.Secret {
-				k := strings.ToLower(h.Name)
-				stored[k] = append(stored[k], h.Value)
-			}
+	}
+	// keep resolves a blank secret row to the saved value it refers to: the
+	// ref must name a secret header of this check with the same name, and
+	// each saved header can be kept by at most one row.
+	usedRefs := map[int]bool{}
+	keep := func(ref, name string) (string, bool) {
+		idx, err := strconv.Atoi(ref)
+		if err != nil || existing == nil || idx < 0 || idx >= len(existing.Config.Headers) || usedRefs[idx] {
+			return "", false
 		}
+		saved := existing.Config.Headers[idx]
+		if !saved.Secret || !strings.EqualFold(saved.Name, name) {
+			return "", false
+		}
+		usedRefs[idx] = true
+		return saved.Value, true
 	}
 
-	names, values, secrets := pf["header_name"], pf["header_value"], pf["header_secret"]
+	names, values, secrets, refs := pf["header_name"], pf["header_value"], pf["header_secret"], pf["header_ref"]
 	var headers []check.Header
 	for i, name := range names {
 		name = strings.TrimSpace(name)
@@ -218,7 +227,7 @@ func (s *Server) parseCheckForm(r *http.Request, existing *store.Check) (checkFo
 		if name == "" {
 			continue
 		}
-		row := headerRow{Name: name, Value: value, Secret: isSecret}
+		row := headerRow{Name: name, Value: value, Secret: isSecret, Ref: at(refs, i)}
 		h := check.Header{Name: name, Value: value, Secret: isSecret}
 		// Validate the plaintext: after encryption the value is always a
 		// valid header value, even when the secret itself is not.
@@ -232,11 +241,9 @@ func (s *Server) parseCheckForm(r *http.Request, existing *store.Check) (checkFo
 		}
 		if isSecret {
 			if value == "" {
-				k := strings.ToLower(name)
-				ok := len(stored[k]) > 0
+				enc, ok := keep(row.Ref, name)
 				if ok {
-					h.Value = stored[k][0]
-					stored[k] = stored[k][1:]
+					h.Value = enc
 				} else {
 					problems = append(problems, "secret header "+name+" needs a value")
 				}

@@ -211,25 +211,66 @@ func TestAssignmentEdgeCases(t *testing.T) {
 		t.Fatal("snapshot unchanged after an update that did not bump revision itself")
 	}
 
-	// Blank secret rows each consume one saved value; extra rows need a value.
+	// Saved secrets are kept per row identity (header_ref), never by name.
 	form := url.Values{"name": {"s"}, "method": {"GET"}, "url": {"https://example.com"}, "interval_seconds": {"60"},
 		"timeout_ms": {"5000"}, "enabled": {"1"},
-		"header_name": {"X-Key"}, "header_value": {"secret-value"}, "header_secret": {"1"}}
+		"header_name": {"X-Key", "X-Key"}, "header_value": {"old-first", "old-second"}, "header_secret": {"1", "1"}}
 	resp, _ := gina.PostForm(e.srv.URL+"/checks", form)
 	resp.Body.Close()
 	id := resp.Request.URL.Path[len("/checks/"):]
-	form["header_name"] = []string{"X-Key", "X-Key", "X-Key"}
-	form["header_value"] = []string{"", "", ""}
-	form["header_secret"] = []string{"1", "1", "1"}
-	resp, _ = gina.PostForm(e.srv.URL+"/checks/"+id, form)
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusUnprocessableEntity {
-		t.Fatalf("duplicated blank secret rows accepted: %d", resp.StatusCode)
+	checkID, _ := strconv.ParseInt(id, 10, 64)
+	values := func() []string {
+		t.Helper()
+		all, _ := getChecks(t, e, tok, "")
+		for _, c := range all.Checks {
+			if c.ID == checkID {
+				var out []string
+				for _, h := range c.HTTP.Headers {
+					out = append(out, h.Value)
+				}
+				return out
+			}
+		}
+		t.Fatal("check not assigned")
+		return nil
 	}
-	form["header_name"], form["header_value"], form["header_secret"] = []string{"X-Key"}, []string{""}, []string{"1"}
-	resp, _ = gina.PostForm(e.srv.URL+"/checks/"+id, form)
-	resp.Body.Close()
-	if resp.Request.URL.Path != "/checks/"+id {
-		t.Fatalf("keeping a single saved secret failed: %s", resp.Request.URL.Path)
+	post := func(names, vals, refs []string) int {
+		t.Helper()
+		form["header_name"], form["header_value"], form["header_ref"] = names, vals, refs
+		form["header_secret"] = make([]string, len(names))
+		for i := range names {
+			form["header_secret"][i] = "1"
+		}
+		resp, _ := gina.PostForm(e.srv.URL+"/checks/"+id, form)
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	key := []string{"X-Key", "X-Key"}
+
+	// Replace the first, keep the second.
+	post(key, []string{"new-first", ""}, []string{"0", "1"})
+	if got := strings.Join(values(), ","); got != "new-first,old-second" {
+		t.Fatalf("partial replacement: got %s", got)
+	}
+	// Remove the first row, keep the second (now saved at index 1).
+	post(key[:1], []string{""}, []string{"1"})
+	if got := strings.Join(values(), ","); got != "old-second" {
+		t.Fatalf("removal: got %s", got)
+	}
+	// A ref can be used once, must exist, and must match the header name.
+	if code := post(key, []string{"", ""}, []string{"0", "0"}); code != http.StatusUnprocessableEntity {
+		t.Fatalf("reused ref accepted: %d", code)
+	}
+	if code := post(key[:1], []string{""}, []string{"7"}); code != http.StatusUnprocessableEntity {
+		t.Fatalf("unknown ref accepted: %d", code)
+	}
+	if code := post([]string{"X-Other"}, []string{""}, []string{"0"}); code != http.StatusUnprocessableEntity {
+		t.Fatalf("ref with a different header name accepted: %d", code)
+	}
+	if code := post(key[:1], []string{""}, []string{""}); code != http.StatusUnprocessableEntity {
+		t.Fatalf("blank secret without a ref accepted: %d", code)
+	}
+	if got := strings.Join(values(), ","); got != "old-second" {
+		t.Fatalf("rejected edits must not change secrets: got %s", got)
 	}
 }

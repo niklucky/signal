@@ -320,6 +320,19 @@ func TestEndToEnd(t *testing.T) {
 	if _, err := e.st.RollupWindow(ctx, time.Now().Add(-2*time.Hour), time.Now(), time.Time{}); err != nil {
 		t.Fatal(err)
 	}
+	// Before the backfill has covered history, long ranges use raw results.
+	if _, page = get(t, alice, e.srv.URL+"/checks/"+strconv.FormatInt(checkID, 10)+"?range=7d"); strings.Contains(page, "hourly rollups") {
+		t.Fatal("long range served from rollups before the backfill completed")
+	}
+	for {
+		more, err := e.st.BackfillStep(ctx, 24*time.Hour, time.Time{}, store.HourStart(time.Now().Add(-2*time.Hour)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !more {
+			break
+		}
+	}
 	code, page = get(t, alice, e.srv.URL+"/checks/"+strconv.FormatInt(checkID, 10)+"?range=7d")
 	if code != 200 || !strings.Contains(page, "hourly rollups") || !strings.Contains(page, `class="phases"`) {
 		t.Fatalf("7d detail page should use rollups and show region phases (%d)", code)

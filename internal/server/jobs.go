@@ -39,13 +39,24 @@ func (s *Server) RunJobs(ctx context.Context) {
 	}
 }
 
-// rawCutoff is the hour-aligned start of retained raw results. Hours before
-// it may be pruned (partially, at the boundary) and are never re-rolled.
+// rawCutoff is the hour-aligned retention boundary: raw results before it
+// are pruned (whole hours only) and never re-rolled; every retained hour is
+// complete and may be re-rolled.
 func (s *Server) rawCutoff(now time.Time) time.Time {
 	if s.cfg.RetentionDays <= 0 {
 		return time.Time{}
 	}
-	return store.HourStart(now.AddDate(0, 0, -s.cfg.RetentionDays)).Add(time.Hour)
+	return store.HourStart(now.AddDate(0, 0, -s.cfg.RetentionDays))
+}
+
+// maxResultAge is how old an uploaded result may be: at most a week, and
+// young enough that its hour is still retained (so it can be rolled up).
+func (s *Server) maxResultAge() time.Duration {
+	age := 7 * 24 * time.Hour
+	if s.cfg.RetentionDays > 0 {
+		age = min(age, time.Duration(s.cfg.RetentionDays)*24*time.Hour-2*time.Hour)
+	}
+	return max(age, time.Hour)
 }
 
 func (s *Server) rollup(ctx context.Context, now time.Time) {
@@ -69,13 +80,15 @@ func (s *Server) rollup(ctx context.Context, now time.Time) {
 
 func (s *Server) cleanup(ctx context.Context, now time.Time) {
 	if s.cfg.RetentionDays > 0 {
-		// Prune strictly before the cutoff hour; that hour stays complete.
-		before := s.rawCutoff(now).Add(-time.Hour)
-		n, err := s.store.DeleteResultsBefore(ctx, before)
-		if err != nil {
+		boundary := s.rawCutoff(now)
+		// Roll up the hours about to be pruned from raw first; if that
+		// fails, keep the raw data so a later run can retry.
+		if err := s.store.FinalizeBefore(ctx, boundary); err != nil {
+			slog.Error("finalizing rollups failed; not pruning raw results", "err", err)
+		} else if n, err := s.store.DeleteResultsBefore(ctx, boundary); err != nil {
 			slog.Error("retention cleanup failed", "err", err)
 		} else if n > 0 {
-			slog.Info("deleted old results", "count", n, "before", before)
+			slog.Info("deleted old results", "count", n, "before", boundary)
 		}
 	}
 	if s.cfg.RollupRetentionDays > 0 {

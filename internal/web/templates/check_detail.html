@@ -66,7 +66,7 @@
       {{range .Data.Stats}}
       <tr>
         <td>{{.AgentName}}{{if .AgentRegion}} <span class="muted small">{{.AgentRegion}}</span>{{end}}</td>
-        <td>{{if .LastOK}}<span class="badge up">up</span>{{else}}<span class="badge down">down</span>{{end}}</td>
+        <td>{{if not .HasLast}}<span class="badge pending">unknown</span>{{else if .LastOK}}<span class="badge up">up</span>{{else}}<span class="badge down">down</span>{{end}}</td>
         <td>{{printf "%.2f" .Uptime}}%</td>
         <td>{{ms .P50ms}}</td><td>{{ms .P95ms}}</td>
         <td>{{ms .AvgDNSms}}</td><td>{{ms .AvgConnms}}</td><td>{{ms .AvgTLSms}}</td><td>{{ms .AvgTTFBms}}</td>

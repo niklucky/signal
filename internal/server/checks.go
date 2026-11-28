@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -452,6 +453,16 @@ var rangeOrder = []string{"1h", "24h", "7d", "30d", "90d"}
 // than raw results (percentiles then come from mergeable histograms).
 func useRollups(d time.Duration) bool { return d > 24*time.Hour }
 
+// rollupsReady reports whether a long range can be served from rollups: only
+// once the backfill covers retained raw history. Until then raw results are
+// used so counts and uptime are complete.
+func (s *Server) rollupsReady(ctx context.Context, d time.Duration) (bool, error) {
+	if !useRollups(d) {
+		return false, nil
+	}
+	return s.store.BackfillComplete(ctx, store.HourStart(time.Now().Add(-rollupRecent)))
+}
+
 func parseRange(r *http.Request) (string, time.Duration) {
 	key := r.URL.Query().Get("range")
 	if d, ok := ranges[key]; ok {
@@ -488,7 +499,11 @@ func (s *Server) handleCheckDetail(w http.ResponseWriter, r *http.Request) {
 	}
 	rangeKey, dur := parseRange(r)
 	since := time.Now().Add(-dur)
-	rollups := useRollups(dur)
+	rollups, err := s.rollupsReady(ctx, dur)
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
 	var stats []store.AgentStats
 	if rollups {
 		stats, err = s.store.CheckStatsHourly(ctx, orgID, id, since)
@@ -579,8 +594,13 @@ func (s *Server) handleCheckSeries(w http.ResponseWriter, r *http.Request) {
 	}
 	_, dur := parseRange(r)
 	since := time.Now().Add(-dur)
+	rollups, err := s.rollupsReady(ctx, dur)
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
 	var points []store.SeriesBucket
-	if useRollups(dur) {
+	if rollups {
 		// Whole hours, ~600 points at most.
 		bucket := max(3600, int64(dur.Seconds())/600/3600*3600)
 		points, err = s.store.SeriesHourly(ctx, orgID, id, since, bucket)

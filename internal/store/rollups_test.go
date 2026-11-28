@@ -3,8 +3,11 @@ package store_test
 import (
 	"context"
 	"math"
+	"os"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 
 	"github.com/niklucky/signal/internal/check"
 	"github.com/niklucky/signal/internal/store"
@@ -188,18 +191,120 @@ func TestRollupCutoffAndBackfill(t *testing.T) {
 	}
 }
 
-// TestRollupTimeZone: hour keys are UTC-aligned even if the database or role
-// default time zone has a fractional offset.
+// TestRollupTimeZone: hour keys are UTC-aligned even if the database
+// default time zone has a fractional offset (a fresh pool picks it up).
 func TestRollupTimeZone(t *testing.T) {
 	f := newFixture(t)
-	st, ctx := f.st, context.Background()
+	ctx := context.Background()
 	testdb.Exec(t, `ALTER DATABASE `+testdb.Name(t)+` SET timezone = 'Asia/Kolkata'`)
 	defer testdb.Exec(t, `ALTER DATABASE `+testdb.Name(t)+` RESET timezone`)
+	st, err := store.Open(ctx, os.Getenv("SIGNAL_TEST_DATABASE_URL")) // new connections
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
 	hour := store.HourStart(time.Now()).Add(-time.Hour)
 	st.InsertResults(ctx, f.eu, []check.Result{f.res(hour.Add(10*time.Minute), true, 100)})
 	st.RollupWindow(ctx, hour, time.Now(), time.Time{})
 	b, err := st.SeriesHourly(ctx, f.org.ID, f.check.ID, hour, 3600)
 	if err != nil || len(b) != 1 || b[0].Bucket%3600 != 0 || b[0].Bucket != hour.Unix() {
 		t.Fatalf("bucket not UTC-hour aligned: %+v %v", b, err)
+	}
+}
+
+// TestDirtyMarkInterleaving: a late result whose transaction is still open
+// holds its dirty mark, so the worker skips it and picks it up after commit.
+func TestDirtyMarkInterleaving(t *testing.T) {
+	f := newFixture(t)
+	st, ctx := f.st, context.Background()
+	hour := store.HourStart(time.Now()).Add(-5 * time.Hour)
+	st.InsertResults(ctx, f.eu, []check.Result{f.res(hour.Add(time.Minute), true, 100)}) // mark exists
+	conn, err := pgx.Connect(ctx, os.Getenv("SIGNAL_TEST_DATABASE_URL"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Same statements InsertResults runs for a late result, left uncommitted.
+	if _, err := tx.Exec(ctx, `INSERT INTO results (check_id, agent_id, started_at, ok, total_ms) VALUES ($1, $2, $3, true, 300)`,
+		f.check.ID, f.eu.ID, hour.Add(2*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO rollup_dirty (check_id, agent_id, hour) VALUES ($1, $2, $3)
+		ON CONFLICT (check_id, agent_id, hour) DO UPDATE SET hour = EXCLUDED.hour`, f.check.ID, f.eu.ID, hour); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := st.RollupDirty(ctx, 10, time.Time{}); err != nil || n != 0 {
+		t.Fatalf("worker consumed a mark held by an open ingest (%d, %v)", n, err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := st.RollupDirty(ctx, 10, time.Time{}); n != 1 {
+		t.Fatalf("mark not processed after commit: %d", n)
+	}
+	agents, _ := st.CheckStatsHourly(ctx, f.org.ID, f.check.ID, hour)
+	if len(agents) != 1 || agents[0].Count != 2 {
+		t.Fatalf("late result missing from rollup: %+v", agents)
+	}
+
+	// A rejected result (unknown check) leaves no mark behind.
+	st.InsertResults(ctx, f.eu, []check.Result{{CheckID: 999999, StartedAt: hour, OK: true}})
+	if n, _ := st.RollupDirty(ctx, 10, time.Time{}); n != 0 {
+		t.Fatalf("rejected result created a dirty mark (%d consumed)", n)
+	}
+}
+
+// TestRollupEdgeCases: percentile interpolation, whole-hour windows,
+// finalize-before-prune and unknown status after pruning.
+func TestRollupEdgeCases(t *testing.T) {
+	f := newFixture(t)
+	st, ctx := f.st, context.Background()
+	hour := store.HourStart(time.Now()).Add(-6 * time.Hour)
+	var rs []check.Result
+	for i := range 19 {
+		rs = append(rs, f.res(hour.Add(time.Duration(i)*time.Minute), true, 100))
+	}
+	rs = append(rs, f.res(hour.Add(30*time.Minute), true, 10_000))
+	st.InsertResults(ctx, f.eu, rs)
+	st.RollupWindow(ctx, hour, hour.Add(time.Hour), time.Time{})
+	// Raw stats use started_at > since; start just before the hour so both
+	// paths see the same 20 runs.
+	roll, _ := st.CheckRegionStats(ctx, f.org.ID, f.check.ID, hour, true)
+	raw, _ := st.CheckRegionStats(ctx, f.org.ID, f.check.ID, hour.Add(-time.Minute), false)
+	if raw[0].Runs != 20 || roll[0].Runs != 20 {
+		t.Fatalf("runs: raw %d rollup %d, want 20", raw[0].Runs, roll[0].Runs)
+	}
+	if rel := math.Abs(roll[0].P95ms-raw[0].P95ms) / raw[0].P95ms; rel > 0.08 {
+		t.Fatalf("p95 rollup %.0f vs raw %.0f (want within 8%%)", roll[0].P95ms, raw[0].P95ms)
+	}
+
+	// A mid-hour upper bound still re-rolls the whole hour.
+	st.RollupWindow(ctx, hour, hour.Add(10*time.Minute), time.Time{})
+	if a, _ := st.CheckStatsHourly(ctx, f.org.ID, f.check.ID, hour); a[0].Count != 20 {
+		t.Fatalf("partial window replaced a complete rollup: %d runs", a[0].Count)
+	}
+
+	// Finalize rolls up hours about to be pruned, even if never rolled.
+	older := hour.Add(-2 * time.Hour)
+	testdb.Exec(t, `INSERT INTO results (check_id, agent_id, started_at, ok, total_ms) VALUES ($1, $2, $3, true, 50)`, f.check.ID, f.eu.ID, older.Add(time.Minute))
+	testdb.Exec(t, `INSERT INTO rollup_dirty (check_id, agent_id, hour) VALUES ($1, $2, $3)`, f.check.ID, f.eu.ID, older)
+	if err := st.FinalizeBefore(ctx, hour.Add(2*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := st.RollupDirty(ctx, 10, time.Time{}); n != 0 {
+		t.Fatal("finalize should drop marks for finalized hours")
+	}
+	st.DeleteResultsBefore(ctx, hour.Add(2*time.Hour))
+	a, _ := st.CheckStatsHourly(ctx, f.org.ID, f.check.ID, older)
+	if len(a) != 1 || a[0].Count != 21 {
+		t.Fatalf("finalized rollups: %+v", a)
+	}
+	// With its raw results pruned, the agent's status is unknown, not down.
+	if a[0].HasLast {
+		t.Fatal("status should be unknown after raw retention removed every result")
 	}
 }

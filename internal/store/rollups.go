@@ -57,13 +57,17 @@ WHERE (h.runs, h.ok_runs, h.avg_ms, h.dns_ms, h.connect_ms, h.tls_ms, h.ttfb_ms,
 	IS DISTINCT FROM (EXCLUDED.runs, EXCLUDED.ok_runs, EXCLUDED.avg_ms, EXCLUDED.dns_ms,
 	                  EXCLUDED.connect_ms, EXCLUDED.tls_ms, EXCLUDED.ttfb_ms, EXCLUDED.hist)`
 
-// RollupWindow (re)computes rollups for the hours starting in [from, to).
-// from is aligned down to an hour and never earlier than notBefore (the
-// raw-retention cutoff: older hours may be partially pruned and must keep
-// the rollups computed while they were complete).
+// RollupWindow (re)computes rollups for the whole hours overlapping
+// [from, to), never earlier than notBefore (the raw-retention boundary:
+// older hours are pruned and must keep the rollups computed before).
 func (s *Store) RollupWindow(ctx context.Context, from, to, notBefore time.Time) (int64, error) {
 	if from.Before(notBefore) {
 		from = notBefore
+	}
+	// Whole hours only: a mid-hour upper bound would replace a complete
+	// rollup with a partial one.
+	if h := HourStart(to); !h.Equal(to) {
+		to = h.Add(time.Hour)
 	}
 	if !from.Before(to) {
 		return 0, nil
@@ -130,7 +134,16 @@ func (s *Store) BackfillStep(ctx context.Context, step time.Duration, notBefore,
 	var cursor time.Time
 	err := s.pool.QueryRow(ctx, `SELECT value FROM rollup_state WHERE key = $1`, backfillKey).Scan(&cursor)
 	if errors.Is(err, pgx.ErrNoRows) {
-		cursor = notBefore
+		// Start at the oldest raw result actually present.
+		var oldest *time.Time
+		if err := s.pool.QueryRow(ctx, `SELECT min(started_at) FROM results`).Scan(&oldest); err != nil {
+			return false, err
+		}
+		if oldest == nil {
+			cursor = until // nothing to backfill
+		} else {
+			cursor = HourStart(*oldest)
+		}
 	} else if err != nil {
 		return false, err
 	}
@@ -138,7 +151,10 @@ func (s *Store) BackfillStep(ctx context.Context, step time.Duration, notBefore,
 		cursor = notBefore
 	}
 	if !cursor.Before(until) {
-		return false, nil
+		if errors.Is(err, pgx.ErrNoRows) {
+			_, err = s.pool.Exec(ctx, `INSERT INTO rollup_state (key, value) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING`, backfillKey, until)
+		}
+		return false, err
 	}
 	end := cursor.Add(step)
 	if end.After(until) {
@@ -151,6 +167,38 @@ func (s *Store) BackfillStep(ctx context.Context, step time.Duration, notBefore,
 		INSERT INTO rollup_state (key, value) VALUES ($1, $2)
 		ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`, backfillKey, end)
 	return true, err
+}
+
+// BackfillComplete reports whether rollups cover the retained raw history,
+// i.e. long-range views can be served from rollups.
+func (s *Store) BackfillComplete(ctx context.Context, recentFrom time.Time) (bool, error) {
+	var cursor time.Time
+	err := s.pool.QueryRow(ctx, `SELECT value FROM rollup_state WHERE key = $1`, backfillKey).Scan(&cursor)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	// The cursor trails the moving recent window by up to one tick.
+	return !cursor.Before(recentFrom.Add(-time.Hour)), nil
+}
+
+// FinalizeBefore rolls up every raw hour before boundary from raw results
+// and drops dirty marks for those hours, so the caller can prune them.
+// Callers must not prune if it returns an error.
+func (s *Store) FinalizeBefore(ctx context.Context, boundary time.Time) error {
+	var oldest *time.Time
+	if err := s.pool.QueryRow(ctx, `SELECT min(started_at) FROM results WHERE started_at < $1`, boundary).Scan(&oldest); err != nil {
+		return err
+	}
+	if oldest != nil {
+		if _, err := s.RollupWindow(ctx, *oldest, boundary, time.Time{}); err != nil {
+			return err
+		}
+	}
+	_, err := s.pool.Exec(ctx, `DELETE FROM rollup_dirty WHERE hour < $1`, boundary)
+	return err
 }
 
 // DeleteRollupsBefore removes hourly rollups older than a time.
@@ -262,24 +310,29 @@ func (s *Store) CheckRegionStats(ctx context.Context, orgID, checkID int64, sinc
 }
 
 // CheckStatsHourly is CheckStats over hourly rollups. The status columns
-// come from each agent's latest raw result, not from the rollups.
+// come from each agent's latest raw result (looked up once per agent);
+// HasLast is false when raw retention has removed it.
 func (s *Store) CheckStatsHourly(ctx context.Context, orgID, checkID int64, since time.Time) ([]AgentStats, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT a.id, a.name, a.region, sum(h.runs),
-		       coalesce(sum(h.ok_runs)::float8 * 100 / nullif(sum(h.runs), 0), 0),
-		       `+weighted("dns_ms")+`, `+weighted("connect_ms")+`, `+weighted("tls_ms")+`, `+weighted("ttfb_ms")+`,
-		       coalesce(jsonb_agg(h.hist) FILTER (WHERE h.hist IS NOT NULL), '[]'),
+		WITH agg AS (
+			SELECT h.agent_id, sum(h.runs) AS runs,
+			       coalesce(sum(h.ok_runs)::float8 * 100 / nullif(sum(h.runs), 0), 0) AS uptime,
+			       `+weighted("dns_ms")+` AS dns, `+weighted("connect_ms")+` AS conn,
+			       `+weighted("tls_ms")+` AS tls, `+weighted("ttfb_ms")+` AS ttfb,
+			       coalesce(jsonb_agg(h.hist) FILTER (WHERE h.hist IS NOT NULL), '[]') AS hists
+			FROM results_hourly h JOIN checks c ON c.id = h.check_id
+			WHERE h.check_id = $1 AND c.org_id = $2 AND h.hour >= $3
+			GROUP BY h.agent_id
+		)
+		SELECT a.id, a.name, a.region, agg.runs, agg.uptime, agg.dns, agg.conn, agg.tls, agg.ttfb, agg.hists,
 		       latest.ok, latest.started_at
-		FROM results_hourly h
-		JOIN checks c ON c.id = h.check_id
-		JOIN agents a ON a.id = h.agent_id
+		FROM agg
+		JOIN agents a ON a.id = agg.agent_id
 		LEFT JOIN LATERAL (
 			SELECT r.ok, r.started_at FROM results r
-			WHERE r.check_id = h.check_id AND r.agent_id = a.id
+			WHERE r.check_id = $1 AND r.agent_id = agg.agent_id
 			ORDER BY r.started_at DESC LIMIT 1
 		) latest ON true
-		WHERE h.check_id = $1 AND c.org_id = $2 AND h.hour >= $3
-		GROUP BY a.id, a.name, a.region, latest.ok, latest.started_at
 		ORDER BY a.region, a.name`, checkID, orgID, HourStart(since))
 	if err != nil {
 		return nil, err
@@ -300,11 +353,8 @@ func (s *Store) CheckStatsHourly(ctx context.Context, orgID, checkID int64, sinc
 			return nil, err
 		}
 		st.P50ms, st.P95ms = h.quantile(0.5), h.quantile(0.95)
-		if lastOK != nil {
-			st.LastOK = *lastOK
-		}
-		if lastAt != nil {
-			st.LastAt = *lastAt
+		if lastOK != nil && lastAt != nil {
+			st.LastOK, st.LastAt, st.HasLast = *lastOK, *lastAt, true
 		}
 		out = append(out, st)
 	}
@@ -333,8 +383,10 @@ func mergeHists(raw []byte) (histogram, error) {
 	return h, nil
 }
 
-// quantile returns the value at q (0..1), taking each bucket's geometric
-// midpoint. Zero when empty.
+// quantile estimates the value at q (0..1) the way percentile_cont does:
+// linear interpolation between the values at ranks floor and ceil of
+// q*(N-1), each value taken as its bucket's geometric midpoint. Zero when
+// empty.
 func (h histogram) quantile(q float64) float64 {
 	var total int64
 	keys := make([]int, 0, len(h))
@@ -346,15 +398,21 @@ func (h histogram) quantile(q float64) float64 {
 		return 0
 	}
 	sort.Ints(keys)
-	target := q * float64(total)
-	var cum int64
-	for _, b := range keys {
-		cum += h[b]
-		if float64(cum) >= target {
-			return bucketValue(b)
+	at := func(rank int64) float64 { // value of the rank-th smallest (0-based)
+		var cum int64
+		for _, b := range keys {
+			cum += h[b]
+			if rank < cum {
+				return bucketValue(b)
+			}
 		}
+		return bucketValue(keys[len(keys)-1])
 	}
-	return bucketValue(keys[len(keys)-1])
+	pos := q * float64(total-1)
+	lo := int64(math.Floor(pos))
+	hi := int64(math.Ceil(pos))
+	vlo, vhi := at(lo), at(hi)
+	return vlo + (pos-float64(lo))*(vhi-vlo)
 }
 
 func bucketValue(b int) float64 {

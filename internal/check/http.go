@@ -259,11 +259,20 @@ func (t *phaseTimer) trace() *httptrace.ClientTrace {
 			}
 			t.mu.Unlock()
 		},
-		ConnectStart: func(string, string) { t.mu.Lock(); t.connStart = now(); t.mu.Unlock() },
+		// Happy Eyeballs may race several dials: the dial phase runs from
+		// the first attempt to the winning connection.
+		ConnectStart: func(string, string) {
+			t.mu.Lock()
+			if t.connStart.IsZero() {
+				t.connStart = now()
+			}
+			t.mu.Unlock()
+		},
 		ConnectDone: func(_, _ string, err error) {
 			t.mu.Lock()
 			if err == nil && !t.connStart.IsZero() {
 				t.connSum += now().Sub(t.connStart)
+				t.connStart = time.Time{} // next hop starts fresh; late losers are ignored
 			}
 			t.mu.Unlock()
 		},

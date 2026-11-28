@@ -2,30 +2,155 @@ package store
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"math"
+	"sort"
+	"strconv"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
-// RollupResults (re)computes hourly rollups for every hour overlapping
-// [from, to). It upserts, so re-running a window is safe and picks up
-// results that arrived late (agents buffer results while offline).
-func (s *Store) RollupResults(ctx context.Context, from, to time.Time) (int64, error) {
-	tag, err := s.pool.Exec(ctx, `
-		INSERT INTO results_hourly (check_id, agent_id, hour, runs, ok_runs, avg_ms, p50_ms, p95_ms, dns_ms, connect_ms, tls_ms, ttfb_ms)
-		SELECT check_id, agent_id, date_trunc('hour', started_at), count(*), count(*) FILTER (WHERE ok),
-		       avg(total_ms) FILTER (WHERE ok),
-		       percentile_cont(0.5) WITHIN GROUP (ORDER BY total_ms) FILTER (WHERE ok),
-		       percentile_cont(0.95) WITHIN GROUP (ORDER BY total_ms) FILTER (WHERE ok),
-		       avg(dns_ms) FILTER (WHERE ok), avg(connect_ms) FILTER (WHERE ok),
-		       avg(tls_ms) FILTER (WHERE ok), avg(ttfb_ms) FILTER (WHERE ok)
+// Hours are keyed with date_bin from a fixed UTC origin, so bucket identity
+// never depends on the session time zone.
+const hourOf = `date_bin('1 hour', %s, timestamptz '2000-01-01 00:00:00+00')`
+
+func hourExpr(col string) string { return fmtSQL(hourOf, col) }
+
+// Histogram layout: HistBuckets log-scale buckets over [1 ms, HistMaxMS];
+// bucket 0 is below 1 ms and HistBuckets+1 at or above HistMaxMS. Each
+// bucket spans ~16% (relative error of a reported percentile ≈ ±8%).
+const (
+	HistBuckets = 64
+	HistMaxMS   = 120_000.0
+)
+
+var histWidth = math.Log(HistMaxMS) / HistBuckets
+
+// rollupInsert aggregates the rows of a "src" CTE (columns check_id,
+// agent_id, hour, ok, total_ms, dns_ms, connect_ms, tls_ms, ttfb_ms) into
+// results_hourly. Unchanged rows are not rewritten.
+const rollupInsert = `,
+agg AS (
+	SELECT check_id, agent_id, hour, count(*) AS runs, count(*) FILTER (WHERE ok) AS ok_runs,
+	       avg(total_ms) FILTER (WHERE ok) AS avg_ms,
+	       avg(dns_ms) FILTER (WHERE ok) AS dns_ms, avg(connect_ms) FILTER (WHERE ok) AS connect_ms,
+	       avg(tls_ms) FILTER (WHERE ok) AS tls_ms, avg(ttfb_ms) FILTER (WHERE ok) AS ttfb_ms
+	FROM src GROUP BY 1, 2, 3
+), hist AS (
+	SELECT check_id, agent_id, hour, jsonb_object_agg(b, n) AS hist
+	FROM (
+		SELECT check_id, agent_id, hour,
+		       width_bucket(ln(greatest(total_ms, 0.001)), 0, ln(120000), 64) AS b, count(*) AS n
+		FROM src WHERE ok GROUP BY 1, 2, 3, 4
+	) x GROUP BY 1, 2, 3
+)
+INSERT INTO results_hourly AS h (check_id, hour, agent_id, runs, ok_runs, avg_ms, dns_ms, connect_ms, tls_ms, ttfb_ms, hist)
+SELECT a.check_id, a.hour, a.agent_id, a.runs, a.ok_runs, a.avg_ms, a.dns_ms, a.connect_ms, a.tls_ms, a.ttfb_ms, hi.hist
+FROM agg a LEFT JOIN hist hi USING (check_id, agent_id, hour)
+ON CONFLICT (check_id, hour, agent_id) DO UPDATE SET
+	runs = EXCLUDED.runs, ok_runs = EXCLUDED.ok_runs, avg_ms = EXCLUDED.avg_ms,
+	dns_ms = EXCLUDED.dns_ms, connect_ms = EXCLUDED.connect_ms, tls_ms = EXCLUDED.tls_ms,
+	ttfb_ms = EXCLUDED.ttfb_ms, hist = EXCLUDED.hist
+WHERE (h.runs, h.ok_runs, h.avg_ms, h.dns_ms, h.connect_ms, h.tls_ms, h.ttfb_ms, h.hist)
+	IS DISTINCT FROM (EXCLUDED.runs, EXCLUDED.ok_runs, EXCLUDED.avg_ms, EXCLUDED.dns_ms,
+	                  EXCLUDED.connect_ms, EXCLUDED.tls_ms, EXCLUDED.ttfb_ms, EXCLUDED.hist)`
+
+// RollupWindow (re)computes rollups for the hours starting in [from, to).
+// from is aligned down to an hour and never earlier than notBefore (the
+// raw-retention cutoff: older hours may be partially pruned and must keep
+// the rollups computed while they were complete).
+func (s *Store) RollupWindow(ctx context.Context, from, to, notBefore time.Time) (int64, error) {
+	if from.Before(notBefore) {
+		from = notBefore
+	}
+	if !from.Before(to) {
+		return 0, nil
+	}
+	tag, err := s.pool.Exec(ctx, `WITH src AS (
+		SELECT check_id, agent_id, `+hourExpr("started_at")+` AS hour, ok, total_ms, dns_ms, connect_ms, tls_ms, ttfb_ms
 		FROM results
-		WHERE started_at >= date_trunc('hour', $1::timestamptz) AND started_at < $2
-		GROUP BY 1, 2, 3
-		ON CONFLICT (check_id, agent_id, hour) DO UPDATE SET
-			runs = EXCLUDED.runs, ok_runs = EXCLUDED.ok_runs, avg_ms = EXCLUDED.avg_ms,
-			p50_ms = EXCLUDED.p50_ms, p95_ms = EXCLUDED.p95_ms, dns_ms = EXCLUDED.dns_ms,
-			connect_ms = EXCLUDED.connect_ms, tls_ms = EXCLUDED.tls_ms, ttfb_ms = EXCLUDED.ttfb_ms`,
-		from, to)
+		WHERE started_at >= `+hourExpr("$1::timestamptz")+` AND started_at < $2
+	)`+rollupInsert, from, to)
 	return tag.RowsAffected(), err
+}
+
+// RollupDirty re-rolls up to limit hours that received late results, and
+// returns how many marks it consumed. Marks for hours before notBefore are
+// dropped without rolling up (see RollupWindow).
+func (s *Store) RollupDirty(ctx context.Context, limit int, notBefore time.Time) (int64, error) {
+	var consumed int64
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
+			DELETE FROM rollup_dirty WHERE (check_id, agent_id, hour) IN (
+				SELECT check_id, agent_id, hour FROM rollup_dirty ORDER BY hour LIMIT $1 FOR UPDATE SKIP LOCKED)
+			RETURNING check_id, agent_id, hour`, limit)
+		if err != nil {
+			return err
+		}
+		var checks, agents []int64
+		var hours []time.Time
+		for rows.Next() {
+			var c, a int64
+			var h time.Time
+			if err := rows.Scan(&c, &a, &h); err != nil {
+				return err
+			}
+			consumed++
+			if h.Before(notBefore) {
+				continue
+			}
+			checks, agents, hours = append(checks, c), append(agents, a), append(hours, h)
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		if len(checks) == 0 {
+			return nil
+		}
+		_, err = tx.Exec(ctx, `WITH d AS (
+			SELECT * FROM unnest($1::bigint[], $2::bigint[], $3::timestamptz[]) AS d(check_id, agent_id, hour)
+		), src AS (
+			SELECT r.check_id, r.agent_id, d.hour, r.ok, r.total_ms, r.dns_ms, r.connect_ms, r.tls_ms, r.ttfb_ms
+			FROM d JOIN results r ON r.check_id = d.check_id AND r.agent_id = d.agent_id
+			 AND r.started_at >= d.hour AND r.started_at < d.hour + interval '1 hour'
+		)`+rollupInsert, checks, agents, hours)
+		return err
+	})
+	return consumed, err
+}
+
+const backfillKey = "backfill_cursor"
+
+// BackfillStep rolls up one more slice of raw history that predates the
+// recent window (e.g. results stored before rollups existed), oldest first,
+// and records progress. It returns false once caught up with until.
+func (s *Store) BackfillStep(ctx context.Context, step time.Duration, notBefore, until time.Time) (bool, error) {
+	var cursor time.Time
+	err := s.pool.QueryRow(ctx, `SELECT value FROM rollup_state WHERE key = $1`, backfillKey).Scan(&cursor)
+	if errors.Is(err, pgx.ErrNoRows) {
+		cursor = notBefore
+	} else if err != nil {
+		return false, err
+	}
+	if cursor.Before(notBefore) {
+		cursor = notBefore
+	}
+	if !cursor.Before(until) {
+		return false, nil
+	}
+	end := cursor.Add(step)
+	if end.After(until) {
+		end = until
+	}
+	if _, err := s.RollupWindow(ctx, cursor, end, notBefore); err != nil {
+		return false, err
+	}
+	_, err = s.pool.Exec(ctx, `
+		INSERT INTO rollup_state (key, value) VALUES ($1, $2)
+		ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`, backfillKey, end)
+	return true, err
 }
 
 // DeleteRollupsBefore removes hourly rollups older than a time.
@@ -33,6 +158,9 @@ func (s *Store) DeleteRollupsBefore(ctx context.Context, before time.Time) (int6
 	tag, err := s.pool.Exec(ctx, `DELETE FROM results_hourly WHERE hour < $1`, before)
 	return tag.RowsAffected(), err
 }
+
+// HourStart aligns t down to the hour (UTC), matching rollup keys.
+func HourStart(t time.Time) time.Time { return t.UTC().Truncate(time.Hour) }
 
 // SeriesHourly is Series over hourly rollups, for long ranges. bucketSec
 // should be a multiple of 3600.
@@ -43,18 +171,17 @@ func (s *Store) SeriesHourly(ctx context.Context, orgID, checkID int64, since ti
 		       sum(h.avg_ms * h.ok_runs) / nullif(sum(h.ok_runs) FILTER (WHERE h.avg_ms IS NOT NULL), 0),
 		       sum(h.ok_runs), sum(h.runs - h.ok_runs)
 		FROM results_hourly h JOIN checks c ON c.id = h.check_id
-		WHERE h.check_id = $1 AND c.org_id = $2 AND h.hour >= date_trunc('hour', $3::timestamptz)
+		WHERE h.check_id = $1 AND c.org_id = $2 AND h.hour >= $3
 		GROUP BY 1, 2
-		ORDER BY 2`, checkID, orgID, since, bucketSec)
+		ORDER BY 2`, checkID, orgID, HourStart(since), bucketSec)
 	if err != nil {
 		return nil, err
 	}
 	return scanBuckets(rows)
 }
 
-// RegionStats aggregates a check's results per agent region since a time.
-// From raw results percentiles are exact; from hourly rollups (fromRollups)
-// p50/p95 are run-weighted means of the hourly values (an approximation).
+// RegionStats aggregates a check's results per agent region. Percentiles
+// are exact from raw results and histogram-based (≈±8%) from rollups.
 type RegionStats struct {
 	Region    string
 	Agents    int64
@@ -69,36 +196,49 @@ type RegionStats struct {
 	TTFBms    float64
 }
 
+// weighted is a run-weighted mean of an hourly column over successful runs.
+func weighted(col string) string {
+	return `coalesce(sum(h.` + col + ` * h.ok_runs) / nullif(sum(h.ok_runs) FILTER (WHERE h.` + col + ` IS NOT NULL), 0), 0)`
+}
+
 // CheckRegionStats returns per-region statistics, from raw results or from
 // hourly rollups.
 func (s *Store) CheckRegionStats(ctx context.Context, orgID, checkID int64, since time.Time, fromRollups bool) ([]RegionStats, error) {
-	raw := `
-		SELECT a.region, count(DISTINCT a.id), count(*), avg(r.ok::int) * 100,
-		       coalesce(percentile_cont(0.5) WITHIN GROUP (ORDER BY r.total_ms) FILTER (WHERE r.ok), 0),
-		       coalesce(percentile_cont(0.95) WITHIN GROUP (ORDER BY r.total_ms) FILTER (WHERE r.ok), 0),
-		       coalesce(avg(r.total_ms) FILTER (WHERE r.ok), 0),
-		       coalesce(avg(r.dns_ms) FILTER (WHERE r.ok), 0), coalesce(avg(r.connect_ms) FILTER (WHERE r.ok), 0),
-		       coalesce(avg(r.tls_ms) FILTER (WHERE r.ok), 0), coalesce(avg(r.ttfb_ms) FILTER (WHERE r.ok), 0)
-		FROM results r JOIN checks c ON c.id = r.check_id JOIN agents a ON a.id = r.agent_id
-		WHERE r.check_id = $1 AND c.org_id = $2 AND r.started_at > $3
-		GROUP BY a.region ORDER BY a.region`
-	rolled := `
-		SELECT a.region, count(DISTINCT a.id), sum(h.runs), sum(h.ok_runs)::float8 * 100 / nullif(sum(h.runs), 0),
-		       coalesce(sum(h.p50_ms * h.ok_runs) / nullif(sum(h.ok_runs) FILTER (WHERE h.p50_ms IS NOT NULL), 0), 0),
-		       coalesce(sum(h.p95_ms * h.ok_runs) / nullif(sum(h.ok_runs) FILTER (WHERE h.p95_ms IS NOT NULL), 0), 0),
-		       coalesce(sum(h.avg_ms * h.ok_runs) / nullif(sum(h.ok_runs) FILTER (WHERE h.avg_ms IS NOT NULL), 0), 0),
-		       coalesce(sum(h.dns_ms * h.ok_runs) / nullif(sum(h.ok_runs) FILTER (WHERE h.dns_ms IS NOT NULL), 0), 0),
-		       coalesce(sum(h.connect_ms * h.ok_runs) / nullif(sum(h.ok_runs) FILTER (WHERE h.connect_ms IS NOT NULL), 0), 0),
-		       coalesce(sum(h.tls_ms * h.ok_runs) / nullif(sum(h.ok_runs) FILTER (WHERE h.tls_ms IS NOT NULL), 0), 0),
-		       coalesce(sum(h.ttfb_ms * h.ok_runs) / nullif(sum(h.ok_runs) FILTER (WHERE h.ttfb_ms IS NOT NULL), 0), 0)
-		FROM results_hourly h JOIN checks c ON c.id = h.check_id JOIN agents a ON a.id = h.agent_id
-		WHERE h.check_id = $1 AND c.org_id = $2 AND h.hour >= date_trunc('hour', $3::timestamptz)
-		GROUP BY a.region ORDER BY a.region`
-	q := raw
-	if fromRollups {
-		q = rolled
+	if !fromRollups {
+		rows, err := s.pool.Query(ctx, `
+			SELECT a.region, count(DISTINCT a.id), count(*), avg(r.ok::int) * 100,
+			       coalesce(percentile_cont(0.5) WITHIN GROUP (ORDER BY r.total_ms) FILTER (WHERE r.ok), 0),
+			       coalesce(percentile_cont(0.95) WITHIN GROUP (ORDER BY r.total_ms) FILTER (WHERE r.ok), 0),
+			       coalesce(avg(r.total_ms) FILTER (WHERE r.ok), 0),
+			       coalesce(avg(r.dns_ms) FILTER (WHERE r.ok), 0), coalesce(avg(r.connect_ms) FILTER (WHERE r.ok), 0),
+			       coalesce(avg(r.tls_ms) FILTER (WHERE r.ok), 0), coalesce(avg(r.ttfb_ms) FILTER (WHERE r.ok), 0)
+			FROM results r JOIN checks c ON c.id = r.check_id JOIN agents a ON a.id = r.agent_id
+			WHERE r.check_id = $1 AND c.org_id = $2 AND r.started_at > $3
+			GROUP BY a.region ORDER BY a.region`, checkID, orgID, since)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		var out []RegionStats
+		for rows.Next() {
+			var st RegionStats
+			if err := rows.Scan(&st.Region, &st.Agents, &st.Runs, &st.Uptime, &st.P50ms, &st.P95ms, &st.AvgMS,
+				&st.DNSms, &st.Connectms, &st.TLSms, &st.TTFBms); err != nil {
+				return nil, err
+			}
+			out = append(out, st)
+		}
+		return out, rows.Err()
 	}
-	rows, err := s.pool.Query(ctx, q, checkID, orgID, since)
+	rows, err := s.pool.Query(ctx, `
+		SELECT a.region, count(DISTINCT a.id), sum(h.runs),
+		       coalesce(sum(h.ok_runs)::float8 * 100 / nullif(sum(h.runs), 0), 0),
+		       `+weighted("avg_ms")+`, `+weighted("dns_ms")+`, `+weighted("connect_ms")+`,
+		       `+weighted("tls_ms")+`, `+weighted("ttfb_ms")+`,
+		       coalesce(jsonb_agg(h.hist) FILTER (WHERE h.hist IS NOT NULL), '[]')
+		FROM results_hourly h JOIN checks c ON c.id = h.check_id JOIN agents a ON a.id = h.agent_id
+		WHERE h.check_id = $1 AND c.org_id = $2 AND h.hour >= $3
+		GROUP BY a.region ORDER BY a.region`, checkID, orgID, HourStart(since))
 	if err != nil {
 		return nil, err
 	}
@@ -106,37 +246,41 @@ func (s *Store) CheckRegionStats(ctx context.Context, orgID, checkID int64, sinc
 	var out []RegionStats
 	for rows.Next() {
 		var st RegionStats
-		var uptime *float64
-		if err := rows.Scan(&st.Region, &st.Agents, &st.Runs, &uptime, &st.P50ms, &st.P95ms, &st.AvgMS,
-			&st.DNSms, &st.Connectms, &st.TLSms, &st.TTFBms); err != nil {
+		var hists []byte
+		if err := rows.Scan(&st.Region, &st.Agents, &st.Runs, &st.Uptime, &st.AvgMS,
+			&st.DNSms, &st.Connectms, &st.TLSms, &st.TTFBms, &hists); err != nil {
 			return nil, err
 		}
-		if uptime != nil {
-			st.Uptime = *uptime
+		h, err := mergeHists(hists)
+		if err != nil {
+			return nil, err
 		}
+		st.P50ms, st.P95ms = h.quantile(0.5), h.quantile(0.95)
 		out = append(out, st)
 	}
 	return out, rows.Err()
 }
 
-// CheckStatsHourly is CheckStats over hourly rollups (p50/p95 approximated
-// as run-weighted means of hourly values).
+// CheckStatsHourly is CheckStats over hourly rollups. The status columns
+// come from each agent's latest raw result, not from the rollups.
 func (s *Store) CheckStatsHourly(ctx context.Context, orgID, checkID int64, since time.Time) ([]AgentStats, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT a.id, a.name, a.region, sum(h.runs),
 		       coalesce(sum(h.ok_runs)::float8 * 100 / nullif(sum(h.runs), 0), 0),
-		       coalesce(sum(h.p50_ms * h.ok_runs) / nullif(sum(h.ok_runs) FILTER (WHERE h.p50_ms IS NOT NULL), 0), 0),
-		       coalesce(sum(h.p95_ms * h.ok_runs) / nullif(sum(h.ok_runs) FILTER (WHERE h.p95_ms IS NOT NULL), 0), 0),
-		       coalesce(sum(h.dns_ms * h.ok_runs) / nullif(sum(h.ok_runs) FILTER (WHERE h.dns_ms IS NOT NULL), 0), 0),
-		       coalesce(sum(h.connect_ms * h.ok_runs) / nullif(sum(h.ok_runs) FILTER (WHERE h.connect_ms IS NOT NULL), 0), 0),
-		       coalesce(sum(h.tls_ms * h.ok_runs) / nullif(sum(h.ok_runs) FILTER (WHERE h.tls_ms IS NOT NULL), 0), 0),
-		       coalesce(sum(h.ttfb_ms * h.ok_runs) / nullif(sum(h.ok_runs) FILTER (WHERE h.ttfb_ms IS NOT NULL), 0), 0),
-		       (array_agg(h.ok_runs = h.runs ORDER BY h.hour DESC))[1],
-		       max(h.hour)
-		FROM results_hourly h JOIN checks c ON c.id = h.check_id JOIN agents a ON a.id = h.agent_id
-		WHERE h.check_id = $1 AND c.org_id = $2 AND h.hour >= date_trunc('hour', $3::timestamptz)
-		GROUP BY a.id, a.name, a.region
-		ORDER BY a.region, a.name`, checkID, orgID, since)
+		       `+weighted("dns_ms")+`, `+weighted("connect_ms")+`, `+weighted("tls_ms")+`, `+weighted("ttfb_ms")+`,
+		       coalesce(jsonb_agg(h.hist) FILTER (WHERE h.hist IS NOT NULL), '[]'),
+		       latest.ok, latest.started_at
+		FROM results_hourly h
+		JOIN checks c ON c.id = h.check_id
+		JOIN agents a ON a.id = h.agent_id
+		LEFT JOIN LATERAL (
+			SELECT r.ok, r.started_at FROM results r
+			WHERE r.check_id = h.check_id AND r.agent_id = a.id
+			ORDER BY r.started_at DESC LIMIT 1
+		) latest ON true
+		WHERE h.check_id = $1 AND c.org_id = $2 AND h.hour >= $3
+		GROUP BY a.id, a.name, a.region, latest.ok, latest.started_at
+		ORDER BY a.region, a.name`, checkID, orgID, HourStart(since))
 	if err != nil {
 		return nil, err
 	}
@@ -144,11 +288,81 @@ func (s *Store) CheckStatsHourly(ctx context.Context, orgID, checkID int64, sinc
 	var out []AgentStats
 	for rows.Next() {
 		var st AgentStats
-		if err := rows.Scan(&st.AgentID, &st.AgentName, &st.AgentRegion, &st.Count, &st.Uptime, &st.P50ms, &st.P95ms,
-			&st.AvgDNSms, &st.AvgConnms, &st.AvgTLSms, &st.AvgTTFBms, &st.LastOK, &st.LastAt); err != nil {
+		var hists []byte
+		var lastOK *bool
+		var lastAt *time.Time
+		if err := rows.Scan(&st.AgentID, &st.AgentName, &st.AgentRegion, &st.Count, &st.Uptime,
+			&st.AvgDNSms, &st.AvgConnms, &st.AvgTLSms, &st.AvgTTFBms, &hists, &lastOK, &lastAt); err != nil {
 			return nil, err
+		}
+		h, err := mergeHists(hists)
+		if err != nil {
+			return nil, err
+		}
+		st.P50ms, st.P95ms = h.quantile(0.5), h.quantile(0.95)
+		if lastOK != nil {
+			st.LastOK = *lastOK
+		}
+		if lastAt != nil {
+			st.LastAt = *lastAt
 		}
 		out = append(out, st)
 	}
 	return out, rows.Err()
+}
+
+// histogram is a merged latency histogram (bucket -> count).
+type histogram map[int]int64
+
+// mergeHists sums a JSON array of {bucket: count} objects.
+func mergeHists(raw []byte) (histogram, error) {
+	var parts []map[string]int64
+	if err := json.Unmarshal(raw, &parts); err != nil {
+		return nil, err
+	}
+	h := histogram{}
+	for _, p := range parts {
+		for k, n := range p {
+			b, err := strconv.Atoi(k)
+			if err != nil {
+				return nil, err
+			}
+			h[b] += n
+		}
+	}
+	return h, nil
+}
+
+// quantile returns the value at q (0..1), taking each bucket's geometric
+// midpoint. Zero when empty.
+func (h histogram) quantile(q float64) float64 {
+	var total int64
+	keys := make([]int, 0, len(h))
+	for b, n := range h {
+		total += n
+		keys = append(keys, b)
+	}
+	if total == 0 {
+		return 0
+	}
+	sort.Ints(keys)
+	target := q * float64(total)
+	var cum int64
+	for _, b := range keys {
+		cum += h[b]
+		if float64(cum) >= target {
+			return bucketValue(b)
+		}
+	}
+	return bucketValue(keys[len(keys)-1])
+}
+
+func bucketValue(b int) float64 {
+	switch {
+	case b <= 0:
+		return 0.5
+	case b > HistBuckets:
+		return HistMaxMS
+	}
+	return math.Exp((float64(b) - 0.5) * histWidth)
 }

@@ -9,6 +9,11 @@ import (
 	"github.com/niklucky/signal/internal/check"
 )
 
+// LateResultAge is how old a result must be to fall outside the recent
+// rollup window (which re-rolls the last two hours every few minutes);
+// older results mark their hour dirty instead.
+const LateResultAge = 90 * time.Minute
+
 // InsertResults stores results reported by an agent and returns how many
 // were stored. Each insert selects from checks with the agent's org filter,
 // so results for checks the agent may not run (or that were just deleted)
@@ -18,6 +23,8 @@ func (s *Store) InsertResults(ctx context.Context, a Agent, results []check.Resu
 		return 0, nil
 	}
 	batch := &pgx.Batch{}
+	var isResult []bool // which queued statements are result inserts
+	lateBefore := time.Now().Add(-LateResultAge)
 	for _, r := range results {
 		var assertions []byte
 		if len(r.Assertions) > 0 {
@@ -40,17 +47,27 @@ func (s *Store) InsertResults(ctx context.Context, a Agent, results []check.Resu
 			r.CheckID, a.ID, r.StartedAt, r.OK, r.StatusCode, r.Error,
 			r.Timings.TotalMS, r.Timings.DNSMS, r.Timings.ConnectMS, r.Timings.TLSMS, r.Timings.TTFBMS,
 			r.BodySize, r.TLSExpiresAt, assertions, runID, a.OrgID, a.Region)
+		isResult = append(isResult, true)
+		// Results for hours that already left the recent rollup window mark
+		// that hour for re-rollup (in the same transaction as the insert).
+		if r.StartedAt.Before(lateBefore) {
+			batch.Queue(`INSERT INTO rollup_dirty (check_id, agent_id, hour)
+				VALUES ($1, $2, `+hourExpr("$3::timestamptz")+`) ON CONFLICT DO NOTHING`, r.CheckID, a.ID, r.StartedAt)
+			isResult = append(isResult, false)
+		}
 	}
 	stored := 0
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		br := tx.SendBatch(ctx, batch)
-		for range batch.Len() {
+		for _, counts := range isResult {
 			tag, err := br.Exec()
 			if err != nil {
 				br.Close()
 				return err
 			}
-			stored += int(tag.RowsAffected())
+			if counts {
+				stored += int(tag.RowsAffected())
+			}
 		}
 		return br.Close()
 	})

@@ -43,3 +43,7 @@ func (s *Store) ListRegions(ctx context.Context, orgID int64) ([]string, error) 
 	}
 	return out, rows.Err()
 }
+
+// fmtSQL substitutes a single %s in a SQL template (identifiers only,
+// never user input).
+func fmtSQL(tmpl, arg string) string { return strings.Replace(tmpl, "%s", arg, 1) }

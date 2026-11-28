@@ -317,7 +317,7 @@ func TestEndToEnd(t *testing.T) {
 		t.Fatalf("series should group by region by default: %s", series)
 	}
 	// Long ranges come from hourly rollups.
-	if _, err := e.st.RollupResults(ctx, time.Now().Add(-2*time.Hour), time.Now()); err != nil {
+	if _, err := e.st.RollupWindow(ctx, time.Now().Add(-2*time.Hour), time.Now(), time.Time{}); err != nil {
 		t.Fatal(err)
 	}
 	code, page = get(t, alice, e.srv.URL+"/checks/"+strconv.FormatInt(checkID, 10)+"?range=7d")

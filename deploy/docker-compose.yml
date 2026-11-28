@@ -30,6 +30,7 @@ services:
       SIGNAL_COOKIE_SECURE: "true"
       SIGNAL_TRUST_PROXY: "true"
       SIGNAL_RETENTION_DAYS: ${SIGNAL_RETENTION_DAYS:-30}
+      SIGNAL_ROLLUP_RETENTION_DAYS: ${SIGNAL_ROLLUP_RETENTION_DAYS:-400}
     depends_on:
       db:
         condition: service_healthy

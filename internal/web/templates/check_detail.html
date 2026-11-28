@@ -33,7 +33,7 @@
 </article>
 
 <article>
-  <header><strong>By region</strong> <span class="muted small">· last {{.Data.Range}}{{if .Data.Rollups}} · p50/p95 approximated from hourly rollups{{end}}</span></header>
+  <header><strong>By region</strong> <span class="muted small">· last {{.Data.Range}}{{if .Data.Rollups}} · p50/p95 from hourly latency histograms (±8%){{end}}</span></header>
   {{if .Data.Regions}}
   <div class="overflow-auto">
   <table class="regions-table">

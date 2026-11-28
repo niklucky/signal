@@ -449,7 +449,7 @@ var ranges = map[string]time.Duration{"1h": time.Hour, "24h": 24 * time.Hour, "7
 var rangeOrder = []string{"1h", "24h", "7d", "30d", "90d"}
 
 // useRollups reports whether a range is served from hourly rollups rather
-// than raw results.
+// than raw results (percentiles then come from mergeable histograms).
 func useRollups(d time.Duration) bool { return d > 24*time.Hour }
 
 func parseRange(r *http.Request) (string, time.Duration) {
@@ -610,27 +610,47 @@ func parseGroup(r *http.Request) string {
 }
 
 // alignSeries puts buckets on a common time axis for uPlot, one line per
-// region (default) or per agent. Lines merging several agents are weighted
-// by each agent's successful runs.
+// region (default) or per agent. Lines are keyed by region value or agent
+// ID (never by display label, so equally named agents stay separate);
+// lines merging several agents are weighted by successful runs.
 func alignSeries(points []store.SeriesBucket, agents []store.Agent, group string) seriesJSON {
-	label := map[int64]string{}
+	byID := map[int64]store.Agent{}
+	nameCount := map[string]int{}
 	for _, a := range agents {
-		switch {
-		case group == "agent" && a.Region != "":
-			label[a.ID] = a.Name + " (" + a.Region + ")"
-		case group == "agent":
-			label[a.ID] = a.Name
-		case a.Region != "":
-			label[a.ID] = a.Region
-		default:
-			label[a.ID] = "no region"
+		byID[a.ID] = a
+		nameCount[a.Name+"\x00"+a.Region]++
+	}
+	keyOf := func(agentID int64) string {
+		if group == "agent" {
+			return "a" + strconv.FormatInt(agentID, 10)
 		}
+		return "r" + byID[agentID].Region
+	}
+	labelOf := func(agentID int64) string {
+		a, ok := byID[agentID]
+		switch {
+		case !ok:
+			return "agent " + strconv.FormatInt(agentID, 10)
+		case group != "agent" && a.Region == "":
+			return "no region"
+		case group != "agent":
+			return a.Region
+		}
+		l := a.Name
+		if a.Region != "" {
+			l += " (" + a.Region + ")"
+		}
+		if nameCount[a.Name+"\x00"+a.Region] > 1 {
+			l += " #" + strconv.FormatInt(a.ID, 10)
+		}
+		return l
 	}
 	type acc struct {
 		sum float64
 		n   int
 	}
-	lines := map[string]map[int64]*acc{} // label -> bucket -> weighted sum
+	lines := map[string]map[int64]*acc{} // key -> bucket -> weighted sum
+	labels := map[string]string{}
 	fails := map[int64]int{}
 	buckets := map[int64]bool{}
 	for _, p := range points {
@@ -639,17 +659,15 @@ func alignSeries(points []store.SeriesBucket, agents []store.Agent, group string
 		if p.AvgMS == nil || p.OKRuns == 0 {
 			continue
 		}
-		l := label[p.AgentID]
-		if l == "" {
-			l = "agent " + strconv.FormatInt(p.AgentID, 10)
+		k := keyOf(p.AgentID)
+		labels[k] = labelOf(p.AgentID)
+		if lines[k] == nil {
+			lines[k] = map[int64]*acc{}
 		}
-		if lines[l] == nil {
-			lines[l] = map[int64]*acc{}
-		}
-		a := lines[l][p.Bucket]
+		a := lines[k][p.Bucket]
 		if a == nil {
 			a = &acc{}
-			lines[l][p.Bucket] = a
+			lines[k][p.Bucket] = a
 		}
 		a.sum += *p.AvgMS * float64(p.OKRuns)
 		a.n += p.OKRuns
@@ -659,15 +677,20 @@ func alignSeries(points []store.SeriesBucket, agents []store.Agent, group string
 		out.X = append(out.X, b)
 	}
 	slices.Sort(out.X)
-	names := make([]string, 0, len(lines))
-	for l := range lines {
-		names = append(names, l)
+	keys := make([]string, 0, len(lines))
+	for k := range lines {
+		keys = append(keys, k)
 	}
-	sort.Strings(names)
-	for _, l := range names {
-		line := seriesLine{Label: l, Data: make([]*float64, len(out.X))}
+	sort.Slice(keys, func(i, j int) bool {
+		if labels[keys[i]] != labels[keys[j]] {
+			return labels[keys[i]] < labels[keys[j]]
+		}
+		return keys[i] < keys[j]
+	})
+	for _, k := range keys {
+		line := seriesLine{Label: labels[k], Data: make([]*float64, len(out.X))}
 		for i, b := range out.X {
-			if a := lines[l][b]; a != nil && a.n > 0 {
+			if a := lines[k][b]; a != nil && a.n > 0 {
 				v := a.sum / float64(a.n)
 				line.Data[i] = &v
 			}
@@ -696,11 +719,8 @@ type regionRow struct {
 // regionRows derives phase segments. TTFB includes DNS, connect and TLS, so
 // server time is TTFB minus those; transfer is total minus TTFB.
 func regionRows(stats []store.RegionStats) []regionRow {
-	widest := 0.0
-	for _, s := range stats {
-		widest = max(widest, s.AvgMS)
-	}
 	out := make([]regionRow, 0, len(stats))
+	widest := 0.0
 	for _, s := range stats {
 		row := regionRow{RegionStats: s, Name: s.Region}
 		if row.Name == "" {
@@ -708,12 +728,18 @@ func regionRows(stats []store.RegionStats) []regionRow {
 		}
 		row.ServerMS = max(0, s.TTFBms-s.DNSms-s.Connectms-s.TLSms)
 		row.XferMS = max(0, s.AvgMS-s.TTFBms)
+		// Scale against the larger of the mean total and the phase sum, so
+		// a bar never overflows even if phase means do not add up exactly.
+		widest = max(widest, s.AvgMS, s.DNSms+s.Connectms+s.TLSms+row.ServerMS+row.XferMS)
+		out = append(out, row)
+	}
+	for i := range out {
+		row := &out[i]
 		if widest > 0 {
 			pct := func(v float64) float64 { return v / widest * 100 }
-			row.DNSPct, row.ConnectPct, row.TLSPct = pct(s.DNSms), pct(s.Connectms), pct(s.TLSms)
+			row.DNSPct, row.ConnectPct, row.TLSPct = pct(row.DNSms), pct(row.Connectms), pct(row.TLSms)
 			row.ServerPct, row.XferPct = pct(row.ServerMS), pct(row.XferMS)
 		}
-		out = append(out, row)
 	}
 	return out
 }

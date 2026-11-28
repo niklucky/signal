@@ -29,6 +29,12 @@ func TestAlignSeriesGrouping(t *testing.T) {
 	if byAgent := alignSeries(points, agents, "agent"); len(byAgent.Series) != 3 || byAgent.Series[0].Label != "fra-1 (eu)" {
 		t.Fatalf("agent series: %+v", byAgent.Series)
 	}
+	// Two agents with the same name and region stay separate lines.
+	twins := []store.Agent{{ID: 1, Name: "fra", Region: "eu"}, {ID: 2, Name: "fra", Region: "eu"}}
+	tw := alignSeries([]store.SeriesBucket{{AgentID: 1, Bucket: 1, AvgMS: f(10), OKRuns: 1}, {AgentID: 2, Bucket: 1, AvgMS: f(90), OKRuns: 1}}, twins, "agent")
+	if len(tw.Series) != 2 || tw.Series[0].Label == tw.Series[1].Label {
+		t.Fatalf("same-named agents merged: %+v", tw.Series)
+	}
 }
 
 func TestRegionRowsPhases(t *testing.T) {
@@ -45,5 +51,10 @@ func TestRegionRowsPhases(t *testing.T) {
 	}
 	if rows[1].Name != "no region" || rows[1].XferMS != 0 {
 		t.Fatalf("clamping / naming: %+v", rows[1])
+	}
+	// Phases that exceed the mean total never overflow the bar.
+	over := regionRows([]store.RegionStats{{Region: "x", AvgMS: 100, DNSms: 80, Connectms: 80, TLSms: 80, TTFBms: 250}})
+	if total := over[0].DNSPct + over[0].ConnectPct + over[0].TLSPct + over[0].ServerPct + over[0].XferPct; total > 100.001 {
+		t.Fatalf("phase bar overflows: %v%%", total)
 	}
 }

@@ -102,8 +102,9 @@ func TestStageCredentials(t *testing.T) {
 	if _, err := StageCredentials(path, false); err == nil {
 		t.Fatal("existing credentials must not be staged over without force")
 	}
-	if entries, _ := os.ReadDir(dir); len(entries) != 1 {
-		t.Fatalf("staging or lock files left behind: %d entries", len(entries))
+	// Only the credentials and the (persistent) lock file remain.
+	if entries, _ := os.ReadDir(dir); len(entries) != 2 {
+		t.Fatalf("staging files left behind: %d entries", len(entries))
 	}
 	// A dangling symlink at the destination is rejected up front.
 	link := filepath.Join(dir, "dangling.env")

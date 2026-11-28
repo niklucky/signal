@@ -88,7 +88,11 @@ type CredentialsWriter struct {
 // until Commit or Abort, so concurrent enrollments for the same file fail
 // before either spends a token. Call Commit after enrolling, or Abort.
 func StageCredentials(path string, force bool) (*CredentialsWriter, error) {
-	lock, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+	lockPath := path + ".lock"
+	if fi, err := os.Lstat(lockPath); err == nil && !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s exists and is not a regular file", lockPath)
+	}
+	lock, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("cannot write credentials next to %s: %w", path, err)
 	}
@@ -127,10 +131,12 @@ func (c *CredentialsWriter) Abort() {
 	unlock(c.lock)
 }
 
+// unlock releases the lock but leaves the lock file in place: unlinking it
+// would let a later enrollment lock a fresh inode while another still holds
+// the old one.
 func unlock(f *os.File) {
 	releaseLock(f)
 	f.Close()
-	os.Remove(f.Name())
 }
 
 // Commit writes the credentials and publishes them atomically. Without

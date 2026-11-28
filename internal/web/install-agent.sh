@@ -46,6 +46,7 @@ CRED_FILE="$CONF_DIR/agent.env"
 STATE_DIR="/var/lib/signal-agent-installer"
 USER_MARKER="$STATE_DIR/created-user"
 PRIVATE_SETTING="$STATE_DIR/allow-private"
+INSTALL_LOCK="$STATE_DIR/lock"
 UNIT="/etc/systemd/system/signal-agent.service"
 USER_NAME="signal-agent"
 
@@ -86,6 +87,37 @@ done
 [ "$(uname -s)" = "Linux" ] || die "only Linux is supported"
 command -v systemctl >/dev/null 2>&1 || die "systemd is required"
 
+# One installer run at a time: overlapping runs could rewrite each other's
+# unit (e.g. enable private targets on a shared agent). mkdir is atomic; a
+# lock left by a dead process is taken over.
+install -d -m 0700 "$STATE_DIR"
+if ! mkdir "$INSTALL_LOCK" 2>/dev/null; then
+	OWNER="$(cat "$INSTALL_LOCK/pid" 2>/dev/null || true)"
+	if [ -n "$OWNER" ] && kill -0 "$OWNER" 2>/dev/null; then
+		die "another installer run is in progress (pid $OWNER)"
+	fi
+	warn "taking over a stale installer lock"
+fi
+echo $$ >"$INSTALL_LOCK/pid"
+release_install_lock() { rm -f "$INSTALL_LOCK/pid"; rmdir "$INSTALL_LOCK" 2>/dev/null || true; }
+trap 'release_install_lock' EXIT
+trap 'exit 130' INT TERM
+
+# The account marker records "pending" before useradd and the account's uid
+# after it. Only an account whose uid matches the marker is ours.
+our_user() {
+	[ -f "$USER_MARKER" ] && id "$USER_NAME" >/dev/null 2>&1 &&
+		[ "$(cat "$USER_MARKER")" = "uid=$(id -u "$USER_NAME")" ]
+}
+check_user() {
+	if id "$USER_NAME" >/dev/null 2>&1 && ! our_user; then
+		if [ -f "$USER_MARKER" ] && [ "$(cat "$USER_MARKER")" = "pending" ]; then
+			die "user $USER_NAME exists but an earlier install was interrupted while creating it; verify the account, then remove it (userdel $USER_NAME) or the marker ($USER_MARKER) and rerun"
+		fi
+		die "user $USER_NAME exists but was not created by this installer; refusing to give it the agent's credentials"
+	fi
+}
+
 uninstall() {
 	info "Stopping and removing signal-agent"
 	systemctl disable --now signal-agent.service 2>/dev/null || true
@@ -93,12 +125,12 @@ uninstall() {
 	rm -rf "$CONF_DIR"
 	systemctl daemon-reload
 	# Only remove the account if this installer created it.
-	if [ -f "$USER_MARKER" ] && id "$USER_NAME" >/dev/null 2>&1; then
+	if our_user; then
 		if ! userdel "$USER_NAME"; then
 			die "could not remove user $USER_NAME; rerun --uninstall after fixing that"
 		fi
 	fi
-	rm -rf "$STATE_DIR"
+	rm -f "$USER_MARKER" "$PRIVATE_SETTING"
 	info "Removed. Delete the agent on the server's Agents page as well."
 }
 
@@ -142,20 +174,18 @@ if [ "$MODE" = "install" ]; then
 		(: </dev/tty) 2>/dev/null || die "no terminal to prompt for the token; use --token-file"
 		TTY_STATE="$(stty -g </dev/tty)" || die "cannot read terminal settings; use --token-file"
 		restore_tty() { stty "$TTY_STATE" </dev/tty 2>/dev/null || true; }
-		trap 'restore_tty' EXIT
-		trap 'restore_tty; exit 130' INT TERM
+		trap 'restore_tty; release_install_lock' EXIT
+		trap 'exit 130' INT TERM
 		stty -echo </dev/tty || die "cannot disable terminal echo; use --token-file"
 		printf "Enrollment token (from the Agents page): " >/dev/tty
 		read -r TOKEN </dev/tty || true
 		restore_tty
-		trap - EXIT INT TERM
+		trap 'release_install_lock' EXIT
 		printf "\n" >/dev/tty
 	fi
 	case "$TOKEN" in sig_enroll_*) ;; *) die "expected an enrollment token (sig_enroll_...)" ;; esac
 	# Fail early if the account exists but is not ours, before spending the token.
-	if id "$USER_NAME" >/dev/null 2>&1 && [ ! -f "$USER_MARKER" ]; then
-		die "user $USER_NAME exists but was not created by this installer; refusing to give it the agent's credentials"
-	fi
+	check_user
 else
 	[ -f "$CRED_FILE" ] || die "no enrolled agent found ($CRED_FILE missing); run a new install"
 fi
@@ -171,7 +201,7 @@ fetch() { # url dest
 }
 
 TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
+trap 'rm -rf "$TMP"; release_install_lock' EXIT
 trap 'exit 130' INT TERM # exit (running the EXIT trap) instead of continuing
 
 ASSET="signal-agent-linux-$ARCH"
@@ -240,12 +270,12 @@ info "Installed $("$BIN" version) to $BIN"
 # Service account: created and owned by this installer, never reused.
 if ! id "$USER_NAME" >/dev/null 2>&1; then
 	info "Creating system user $USER_NAME"
-	# Write the marker first: an interrupted run then still owns the account.
-	install -d -m 0700 "$STATE_DIR"
-	echo "$USER_NAME" >"$USER_MARKER"
+	# "pending" first, the uid once the account exists (see our_user).
+	echo "pending" >"$USER_MARKER"
 	useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$USER_NAME"
-elif [ ! -f "$USER_MARKER" ]; then
-	die "user $USER_NAME exists but was not created by this installer"
+	echo "uid=$(id -u "$USER_NAME")" >"$USER_MARKER"
+else
+	check_user
 fi
 install -d -m 0750 -o root -g "$USER_NAME" "$CONF_DIR"
 

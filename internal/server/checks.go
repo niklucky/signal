@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"slices"
 	"sort"
@@ -80,11 +81,21 @@ type checkForm struct {
 	Body            string
 	Headers         []headerRow
 	Assertions      []check.Assertion
+	Regions         []string
 	Errors          []string
+}
+
+// regionOption is a checkbox on the check form.
+type regionOption struct {
+	Name     string
+	Selected bool
+	// Unavailable marks a selected region that no agent serves anymore.
+	Unavailable bool
 }
 
 type formPage struct {
 	Form           checkForm
+	RegionOptions  []regionOption
 	Methods        []string
 	SourceOpsJSON  string
 	MinInterval    int
@@ -109,11 +120,30 @@ func (s *Server) renderForm(w http.ResponseWriter, r *http.Request, status int, 
 		title = "Edit " + f.Name
 	}
 	w.Header().Set("Cache-Control", "no-store")
+	available, err := s.store.ListRegions(r.Context(), sessionFrom(r.Context()).Org.ID)
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
 	s.render(w, r, status, "check_form", title, "checks", formPage{
-		Form: f, Methods: check.Methods(), SourceOpsJSON: sourceOpsJSON,
+		Form: f, RegionOptions: regionOptions(available, f.Regions),
+		Methods: check.Methods(), SourceOpsJSON: sourceOpsJSON,
 		MinInterval: check.MinIntervalSeconds, MinTimeout: check.MinTimeoutMS, MaxTimeout: check.MaxTimeoutMS,
 		EmptyAssertion: check.Assertion{Source: check.SourceJSON, Op: check.OpExists},
 	})
+}
+
+func regionOptions(available, selected []string) []regionOption {
+	var out []regionOption
+	for _, r := range available {
+		out = append(out, regionOption{Name: r, Selected: slices.Contains(selected, r)})
+	}
+	for _, r := range selected {
+		if !slices.Contains(available, r) {
+			out = append(out, regionOption{Name: r, Selected: true, Unavailable: true})
+		}
+	}
+	return out
 }
 
 func formFromCheck(c store.Check) checkForm {
@@ -121,7 +151,7 @@ func formFromCheck(c store.Check) checkForm {
 		ID: c.ID, Name: c.Name, Method: c.Config.Method, URL: c.Config.URL,
 		IntervalSeconds: c.IntervalSeconds, TimeoutMS: c.TimeoutMS,
 		FollowRedirects: c.Config.FollowRedirects, Enabled: c.Enabled, Body: c.Config.Body,
-		Assertions: c.Config.Assertions,
+		Assertions: c.Config.Assertions, Regions: c.Regions,
 	}
 	for _, h := range c.Config.Headers {
 		row := headerRow{Name: h.Name, Secret: h.Secret}
@@ -209,6 +239,21 @@ func (s *Server) parseCheckForm(r *http.Request, existing *store.Check) (checkFo
 		headers = append(headers, h)
 	}
 
+	for _, raw := range pf["regions"] {
+		reg, err := store.NormalizeRegion(raw)
+		if err != nil || reg == "" {
+			problems = append(problems, "invalid region "+strconv.Quote(raw))
+			continue
+		}
+		if !slices.Contains(f.Regions, reg) {
+			f.Regions = append(f.Regions, reg)
+		}
+	}
+	if len(f.Regions) > store.MaxRegionsPerCheck {
+		problems = append(problems, fmt.Sprintf("at most %d regions per check", store.MaxRegionsPerCheck))
+	}
+	slices.Sort(f.Regions)
+
 	sources, paths, ops, avals := pf["assert_source"], pf["assert_path"], pf["assert_op"], pf["assert_value"]
 	for i, src := range sources {
 		if src == "" {
@@ -233,7 +278,7 @@ func (s *Server) parseCheckForm(r *http.Request, existing *store.Check) (checkFo
 	}
 
 	c := store.Check{
-		ID: f.ID, Name: f.Name, Type: check.TypeHTTP, Enabled: f.Enabled,
+		ID: f.ID, Name: f.Name, Type: check.TypeHTTP, Enabled: f.Enabled, Regions: f.Regions,
 		IntervalSeconds: f.IntervalSeconds, TimeoutMS: f.TimeoutMS,
 		Config: check.HTTPConfig{
 			Method: f.Method, URL: f.URL, Headers: headers, Body: f.Body,

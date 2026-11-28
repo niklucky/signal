@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"time"
 
 	"github.com/niklucky/signal/internal/check"
@@ -19,16 +20,18 @@ type Check struct {
 	IntervalSeconds int
 	TimeoutMS       int
 	Config          check.HTTPConfig
-	CreatedAt       time.Time
-	UpdatedAt       time.Time
+	// Regions the check runs from; empty means all agents.
+	Regions   []string
+	CreatedAt time.Time
+	UpdatedAt time.Time
 }
 
-const checkCols = `id, org_id, name, type, enabled, interval_seconds, timeout_ms, config, created_at, updated_at`
+const checkCols = `id, org_id, name, type, enabled, interval_seconds, timeout_ms, config, regions, created_at, updated_at`
 
 func scanCheck(row interface{ Scan(...any) error }) (Check, error) {
 	var c Check
 	var cfg []byte
-	if err := row.Scan(&c.ID, &c.OrgID, &c.Name, &c.Type, &c.Enabled, &c.IntervalSeconds, &c.TimeoutMS, &cfg, &c.CreatedAt, &c.UpdatedAt); err != nil {
+	if err := row.Scan(&c.ID, &c.OrgID, &c.Name, &c.Type, &c.Enabled, &c.IntervalSeconds, &c.TimeoutMS, &cfg, &c.Regions, &c.CreatedAt, &c.UpdatedAt); err != nil {
 		return c, err
 	}
 	return c, json.Unmarshal(cfg, &c.Config)
@@ -41,9 +44,9 @@ func (s *Store) CreateCheck(ctx context.Context, c Check) (Check, error) {
 		return c, err
 	}
 	return scanCheck(s.pool.QueryRow(ctx, `
-		INSERT INTO checks (org_id, name, type, enabled, interval_seconds, timeout_ms, config)
-		VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING `+checkCols,
-		c.OrgID, c.Name, c.Type, c.Enabled, c.IntervalSeconds, c.TimeoutMS, cfg))
+		INSERT INTO checks (org_id, name, type, enabled, interval_seconds, timeout_ms, config, regions)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING `+checkCols,
+		c.OrgID, c.Name, c.Type, c.Enabled, c.IntervalSeconds, c.TimeoutMS, cfg, nonNil(c.Regions)))
 }
 
 // UpdateCheck saves a check owned by c.OrgID.
@@ -53,9 +56,9 @@ func (s *Store) UpdateCheck(ctx context.Context, c Check) error {
 		return err
 	}
 	tag, err := s.pool.Exec(ctx, `
-		UPDATE checks SET name = $3, enabled = $4, interval_seconds = $5, timeout_ms = $6, config = $7, updated_at = now()
+		UPDATE checks SET name = $3, enabled = $4, interval_seconds = $5, timeout_ms = $6, config = $7, regions = $8, updated_at = now()
 		WHERE id = $1 AND org_id = $2`,
-		c.ID, c.OrgID, c.Name, c.Enabled, c.IntervalSeconds, c.TimeoutMS, cfg)
+		c.ID, c.OrgID, c.Name, c.Enabled, c.IntervalSeconds, c.TimeoutMS, cfg, nonNil(c.Regions))
 	if err == nil && tag.RowsAffected() == 0 {
 		return ErrNotFound
 	}
@@ -87,12 +90,33 @@ func (s *Store) DeleteCheck(ctx context.Context, orgID, id int64) error {
 	return err
 }
 
-// ChecksForAgent returns the enabled checks an agent should run: its org's
-// checks, or every org's checks for a shared agent.
-func (s *Store) ChecksForAgent(ctx context.Context, a Agent) ([]Check, error) {
-	rows, err := s.pool.Query(ctx, `SELECT `+checkCols+` FROM checks
-		WHERE enabled AND ($1::bigint IS NULL OR org_id = $1)
-		ORDER BY id`, a.OrgID)
+// assignedFilter selects the enabled checks an agent runs: its org's checks
+// (every org's for a shared agent) whose region list is empty or contains
+// the agent's region. $1 is the agent's org (NULL if shared), $2 its region.
+const assignedFilter = `c.enabled AND ($1::bigint IS NULL OR c.org_id = $1)
+	AND (cardinality(c.regions) = 0 OR $2::text = ANY (c.regions))`
+
+// AssignmentSnapshot identifies the exact set of checks assigned to an
+// agent: a hash over (id, updated_at) of every assigned check. Any edit,
+// pause, deletion or region change produces a different snapshot.
+func (s *Store) AssignmentSnapshot(ctx context.Context, a Agent) (snapshot string, count int, err error) {
+	err = s.pool.QueryRow(ctx, `
+		SELECT coalesce(md5(string_agg(c.id::text || ':' || (extract(epoch FROM c.updated_at) * 1e6)::bigint::text, ',' ORDER BY c.id)), ''),
+		       count(*)
+		FROM checks c WHERE `+assignedFilter, a.OrgID, a.Region).Scan(&snapshot, &count)
+	return snapshot, count, err
+}
+
+// ChecksForAgent returns up to limit assigned checks with id > afterID, in
+// id order. limit <= 0 returns all of them.
+func (s *Store) ChecksForAgent(ctx context.Context, a Agent, afterID int64, limit int) ([]Check, error) {
+	q := `SELECT ` + prefixed("c", checkCols) + ` FROM checks c WHERE ` + assignedFilter + ` AND c.id > $3 ORDER BY c.id`
+	args := []any{a.OrgID, a.Region, afterID}
+	if limit > 0 {
+		q += ` LIMIT $4`
+		args = append(args, limit)
+	}
+	rows, err := s.pool.Query(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -106,6 +130,22 @@ func (s *Store) ChecksForAgent(ctx context.Context, a Agent) ([]Check, error) {
 		out = append(out, c)
 	}
 	return out, rows.Err()
+}
+
+// prefixed qualifies a comma-separated column list with a table alias.
+func prefixed(alias, cols string) string {
+	parts := strings.Split(cols, ",")
+	for i, p := range parts {
+		parts[i] = alias + "." + strings.TrimSpace(p)
+	}
+	return strings.Join(parts, ", ")
+}
+
+func nonNil(s []string) []string {
+	if s == nil {
+		return []string{}
+	}
+	return s
 }
 
 // CheckSummary is a dashboard row.

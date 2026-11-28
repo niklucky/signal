@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -62,5 +63,48 @@ func TestResultQueueBounds(t *testing.T) {
 	}
 	if n := q.batchLen(); n != maxPerPost {
 		t.Fatalf("expected %d, got %d", maxPerPost, n)
+	}
+}
+
+// TestPagedAssignmentRestartsOnConflict serves two pages; the first attempt
+// gets a 409 on page 2, the retry succeeds, and only then are jobs started.
+func TestPagedAssignmentRestartsOnConflict(t *testing.T) {
+	mk := func(id int64) check.Spec {
+		return check.Spec{ID: id, Type: check.TypeHTTP, IntervalSeconds: 3600, TimeoutMS: 1000,
+			HTTP: &check.HTTPConfig{Method: "GET", URL: "https://example.com"}}
+	}
+	conflicts := 1
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if q.Get("limit") == "" {
+			t.Error("agent must use the paged protocol")
+		}
+		w.Header().Set("ETag", `"snap"`)
+		if q.Get("cursor") == "" {
+			json.NewEncoder(w).Encode(checksResponse{Snapshot: "snap", NextCursor: 2, Checks: []check.Spec{mk(1), mk(2)}})
+			return
+		}
+		if q.Get("snapshot") != "snap" || q.Get("cursor") != "2" {
+			t.Errorf("unexpected page request %s", r.URL.RawQuery)
+		}
+		if conflicts > 0 {
+			conflicts--
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		json.NewEncoder(w).Encode(checksResponse{Snapshot: "snap", Checks: []check.Spec{mk(3)}})
+	}))
+	defer srv.Close()
+	a, err := New(Config{ServerURL: srv.URL, Token: "sig_agent_x", Version: "test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() { cancel(); a.wg.Wait() }()
+	if err := a.poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(a.jobs) != 3 || a.etag != `"snap"` {
+		t.Fatalf("want 3 jobs and etag set, got %d jobs, etag %q", len(a.jobs), a.etag)
 	}
 }

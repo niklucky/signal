@@ -28,6 +28,18 @@
     <label><input type="checkbox" name="enabled" value="1"{{if $f.Enabled}} checked{{end}}> Enabled</label>
   </fieldset>
 
+  <h4>Run from</h4>
+  {{if .Data.RegionOptions}}
+  <fieldset class="regions">
+    {{range .Data.RegionOptions}}
+    <label><input type="checkbox" name="regions" value="{{.Name}}"{{if .Selected}} checked{{end}}> {{.Name}}{{if .Unavailable}} <span class="error small">(no agents)</span>{{end}}</label>
+    {{end}}
+  </fieldset>
+  <p class="muted small">Leave all unchecked to run from every available agent, including agents in regions added later.</p>
+  {{else}}
+  <p class="muted small">Runs from every available agent. Give agents a region to choose where checks run from.</p>
+  {{end}}
+
   <h4>Headers</h4>
   <p class="muted small">Mark credentials as <em>secret</em>: they are encrypted at rest and never shown again. Agents receive them to make the request.</p>
   <div id="headers" class="rows">

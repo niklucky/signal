@@ -24,6 +24,7 @@ const (
 	MaxSchemaSize      = 64 << 10
 	MaxAssertionValue  = 4 << 10
 	MaxAssertionPath   = 1 << 10
+	MaxHeaderValue     = 8 << 10
 )
 
 var allowedMethods = []string{
@@ -102,6 +103,11 @@ func (s *Spec) ValidateForSave(previous []Assertion) error {
 		return err
 	}
 	if s.HTTP != nil {
+		for _, h := range s.HTTP.Headers {
+			if len(h.Value) > MaxHeaderValue {
+				p = append(p, fmt.Sprintf("value of header %s exceeds %d bytes", h.Name, MaxHeaderValue))
+			}
+		}
 		for i, a := range s.HTTP.Assertions {
 			if slices.Contains(previous, a) {
 				continue

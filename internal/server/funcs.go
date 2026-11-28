@@ -3,6 +3,7 @@ package server
 import (
 	"fmt"
 	"html/template"
+	"strings"
 	"time"
 
 	"github.com/niklucky/signal/internal/check"
@@ -34,7 +35,8 @@ var templateFuncs = template.FuncMap{
 	"assertionRow": func(a check.Assertion) assertionRowData {
 		return assertionRowData{A: a, Sources: check.Sources(), Ops: check.OpsFor(a.Source)}
 	},
-	"ms": formatMS,
+	"ms":   formatMS,
+	"join": strings.Join,
 	"msp": func(v *float64) string {
 		if v == nil {
 			return "–"

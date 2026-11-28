@@ -108,3 +108,30 @@ func TestPagedAssignmentRestartsOnConflict(t *testing.T) {
 		t.Fatalf("want 3 jobs and etag set, got %d jobs, etag %q", len(a.jobs), a.etag)
 	}
 }
+
+// TestContinuationMustMatchSnapshot: a follow-up page without the original
+// snapshot (e.g. a v1 server mid-rollout) must not be merged.
+func TestContinuationMustMatchSnapshot(t *testing.T) {
+	mk := func(id int64) check.Spec {
+		return check.Spec{ID: id, Type: check.TypeHTTP, IntervalSeconds: 3600, TimeoutMS: 1000,
+			HTTP: &check.HTTPConfig{Method: "GET", URL: "https://example.com"}}
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("cursor") == "" {
+			json.NewEncoder(w).Encode(checksResponse{Snapshot: "snap", NextCursor: 1, Checks: []check.Spec{mk(1)}})
+			return
+		}
+		// v1-style full list: no snapshot, no cursor.
+		json.NewEncoder(w).Encode(checksResponse{Checks: []check.Spec{mk(1), mk(2), mk(3)}})
+	}))
+	defer srv.Close()
+	a, _ := New(Config{ServerURL: srv.URL, Token: "sig_agent_x", Version: "test"})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() { cancel(); a.wg.Wait() }()
+	if err := a.poll(ctx); err == nil {
+		t.Fatal("expected an error for a mismatched continuation")
+	}
+	if len(a.jobs) != 0 {
+		t.Fatalf("jobs started from a mixed assignment: %d", len(a.jobs))
+	}
+}

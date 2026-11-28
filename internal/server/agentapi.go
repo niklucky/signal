@@ -3,6 +3,8 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -128,51 +130,73 @@ func (s *Server) handleAgentChecks(w http.ResponseWriter, r *http.Request) {
 		limit = min(limit, maxPageChecks)
 	}
 
-	snapshot, _, err := s.store.AssignmentSnapshot(ctx, a)
-	if err != nil {
-		s.serverError(w, r, err)
-		return
-	}
-	etag := `"` + snapshot + `"`
-	w.Header().Set("ETag", etag)
-	w.Header().Set("Cache-Control", "no-store")
-	if cursor == 0 && r.Header.Get("If-None-Match") == etag {
-		w.WriteHeader(http.StatusNotModified)
-		return
-	}
-	if want := q.Get("snapshot"); want != "" && want != snapshot {
-		http.Error(w, "assignment changed; restart from the first page", http.StatusConflict)
-		return
-	}
-
 	fetch := 0
 	if paged {
 		fetch = limit + 1 // one extra row tells us whether more remain
 	}
-	checks, err := s.store.ChecksForAgent(ctx, a, cursor, fetch)
+	resp := ChecksResponse{PollIntervalSeconds: PollIntervalSeconds, Checks: []check.Spec{}}
+	var status int // non-zero: answer with this status and no body
+	var lastID int64
+	size, n, seen := 0, 0, 0 // bytes and checks included, rows read
+	err := s.store.AssignmentPage(ctx, a, cursor, fetch,
+		func(dbSnapshot string) bool {
+			// The key fingerprint is part of the snapshot: fixing a wrong
+			// SIGNAL_SECRET_KEY changes it, so agents refetch the checks
+			// that could not be decrypted before.
+			sum := sha256.Sum256([]byte(dbSnapshot + "|" + s.box.KeyID()))
+			resp.Snapshot = hex.EncodeToString(sum[:16])
+			etag := `"` + resp.Snapshot + `"`
+			w.Header().Set("ETag", etag)
+			w.Header().Set("Cache-Control", "no-store")
+			switch {
+			case cursor == 0 && r.Header.Get("If-None-Match") == etag:
+				status = http.StatusNotModified
+			case q.Get("snapshot") != "" && q.Get("snapshot") != resp.Snapshot:
+				status = http.StatusConflict
+			}
+			return status == 0
+		},
+		func(c store.Check) bool {
+			// Every row read counts toward the limit (including skipped
+			// ones), so the limit+1 probe row reliably signals "more".
+			if paged && seen == limit {
+				resp.NextCursor = lastID
+				return false
+			}
+			seen++
+			cfg, err := s.decryptHeaders(c.Config)
+			if err != nil {
+				slog.Error("skipping check with undecryptable secret", "check_id", c.ID, "err", err)
+				lastID = c.ID
+				return true
+			}
+			spec := check.Spec{ID: c.ID, Type: c.Type, IntervalSeconds: c.IntervalSeconds, TimeoutMS: c.TimeoutMS, HTTP: &cfg}
+			if paged {
+				b, _ := json.Marshal(spec)
+				// Check the budget before adding, so a page never exceeds
+				// it except for a single oversized check on its own.
+				if n > 0 && size+len(b) > maxPageBytes {
+					resp.NextCursor = lastID
+					return false
+				}
+				size += len(b)
+			}
+			resp.Checks = append(resp.Checks, spec)
+			lastID = c.ID
+			n++
+			return true
+		})
 	if err != nil {
 		s.serverError(w, r, err)
 		return
 	}
-	resp := ChecksResponse{PollIntervalSeconds: PollIntervalSeconds, Snapshot: snapshot, Checks: make([]check.Spec, 0, len(checks))}
-	size := 0
-	for i, c := range checks {
-		if paged && (i == limit || (i > 0 && size > maxPageBytes)) {
-			resp.NextCursor = checks[i-1].ID
-			break
-		}
-		cfg, err := s.decryptHeaders(c.Config)
-		if err != nil {
-			slog.Error("skipping check with undecryptable secret", "check_id", c.ID, "err", err)
-			continue
-		}
-		spec := check.Spec{ID: c.ID, Type: c.Type, IntervalSeconds: c.IntervalSeconds, TimeoutMS: c.TimeoutMS, HTTP: &cfg}
-		if paged {
-			if b, err := json.Marshal(spec); err == nil {
-				size += len(b)
-			}
-		}
-		resp.Checks = append(resp.Checks, spec)
+	switch status {
+	case http.StatusNotModified:
+		w.WriteHeader(status)
+		return
+	case http.StatusConflict:
+		http.Error(w, "assignment changed; restart from the first page", status)
+		return
 	}
 	body, err := json.Marshal(resp)
 	if err != nil {

@@ -2,8 +2,11 @@ package server_test
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strconv"
 	"strings"
@@ -105,8 +108,8 @@ func TestRegionsAndPaging(t *testing.T) {
 		t.Fatalf("expected 304, got %d", r304.StatusCode)
 	}
 
-	// Editing a check mid-paging invalidates the snapshot.
-	time.Sleep(2 * time.Millisecond)
+	// Editing a check mid-paging invalidates the snapshot (no sleep needed:
+	// snapshots use a per-check revision, not timestamps).
 	everywhere.Name = "renamed"
 	if err := e.st.UpdateCheck(ctx, everywhere); err != nil {
 		t.Fatal(err)
@@ -117,6 +120,24 @@ func TestRegionsAndPaging(t *testing.T) {
 	p1b, _ := getChecks(t, e, eu, "?limit=4")
 	if p1b.Snapshot == p1.Snapshot {
 		t.Fatal("snapshot did not change after an edit")
+	}
+	everywhere.Name = "renamed again" // second edit within the same instant
+	e.st.UpdateCheck(ctx, everywhere)
+	if p1c, _ := getChecks(t, e, eu, "?limit=4"); p1c.Snapshot == p1b.Snapshot {
+		t.Fatal("snapshot did not change after a rapid second edit")
+	}
+
+	// A different encryption key yields a different snapshot, so fixing a
+	// wrong SIGNAL_SECRET_KEY makes agents refetch.
+	key := make([]byte, 32)
+	rand.Read(key)
+	box2, _ := secret.NewBox(base64.StdEncoding.EncodeToString(key))
+	s2, _ := server.New(server.Config{Version: "test"}, e.st, box2)
+	ts2 := httptest.NewServer(s2.Handler())
+	defer ts2.Close()
+	e2 := &env{st: e.st, srv: ts2}
+	if other, _ := getChecks(t, e2, eu, "?limit=4"); other.Snapshot == "" || other.Snapshot == p1b.Snapshot {
+		t.Fatal("snapshot does not depend on the encryption key")
 	}
 
 	// Pausing removes the check from the assignment.

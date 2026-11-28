@@ -215,6 +215,11 @@ func (a *Agent) fetchAssignment(ctx context.Context) error {
 			if cr.PollIntervalSeconds > 0 {
 				a.pollEvery = time.Duration(min(max(cr.PollIntervalSeconds, 10), 300)) * time.Second
 			}
+		} else if cr.Snapshot != snapshot {
+			// A continuation must belong to the same snapshot. Anything else
+			// (e.g. a v1 server behind a load balancer mid-rollout returning
+			// its full list) would mix two assignments.
+			return errSnapshotChanged
 		}
 		all = append(all, cr.Checks...)
 		if cr.NextCursor == 0 {

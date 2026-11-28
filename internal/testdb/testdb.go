@@ -39,3 +39,18 @@ func Open(t *testing.T) *store.Store {
 	t.Cleanup(st.Close)
 	return st
 }
+
+// Exec runs SQL directly against the test database, bypassing the store
+// (e.g. to set up legacy rows a migration must repair).
+func Exec(t *testing.T, sql string, args ...any) {
+	t.Helper()
+	ctx := context.Background()
+	conn, err := pgx.Connect(ctx, os.Getenv("SIGNAL_TEST_DATABASE_URL"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	if _, err := conn.Exec(ctx, sql, args...); err != nil {
+		t.Fatal(err)
+	}
+}

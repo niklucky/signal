@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
@@ -16,7 +17,14 @@ import (
 const prefix = "enc:v1:"
 
 // Box encrypts and decrypts values with a single key.
-type Box struct{ aead cipher.AEAD }
+type Box struct {
+	aead  cipher.AEAD
+	keyID string
+}
+
+// KeyID is a short, non-reversible fingerprint of the key. It changes when
+// the key changes, so caches of decrypted data can be invalidated.
+func (b *Box) KeyID() string { return b.keyID }
 
 // NewBox builds a Box from a base64-encoded 32-byte key.
 func NewBox(b64Key string) (*Box, error) {
@@ -35,7 +43,8 @@ func NewBox(b64Key string) (*Box, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Box{aead: aead}, nil
+	id := sha256.Sum256(append([]byte("signal-key-id\x00"), key...))
+	return &Box{aead: aead, keyID: hex.EncodeToString(id[:8])}, nil
 }
 
 // IsEncrypted reports whether s looks like a value produced by Encrypt.

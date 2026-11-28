@@ -221,6 +221,11 @@ func (s *Server) parseCheckForm(r *http.Request, existing *store.Check) (checkFo
 		if !httpguts.ValidHeaderFieldValue(value) {
 			problems = append(problems, "invalid value for header "+name)
 		}
+		// Secret values are measured here, as plaintext; ValidateForSave
+		// only sees their ciphertext. Kept (blank) secrets are not re-checked.
+		if isSecret && len(value) > check.MaxHeaderValue {
+			problems = append(problems, fmt.Sprintf("value of header %s exceeds %d bytes", name, check.MaxHeaderValue))
+		}
 		if isSecret {
 			if value == "" {
 				enc, ok := stored[strings.ToLower(name)]
@@ -286,9 +291,9 @@ func (s *Server) parseCheckForm(r *http.Request, existing *store.Check) (checkFo
 		},
 	}
 	spec := check.Spec{Type: c.Type, IntervalSeconds: c.IntervalSeconds, TimeoutMS: c.TimeoutMS, HTTP: &c.Config}
-	var previous []check.Assertion
+	var previous *check.HTTPConfig
 	if existing != nil {
-		previous = existing.Config.Assertions
+		previous = &existing.Config
 	}
 	if err := spec.ValidateForSave(previous); err != nil {
 		var ve *check.ValidationError

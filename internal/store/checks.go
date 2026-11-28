@@ -6,6 +6,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/niklucky/signal/internal/check"
 )
 
@@ -56,7 +58,8 @@ func (s *Store) UpdateCheck(ctx context.Context, c Check) error {
 		return err
 	}
 	tag, err := s.pool.Exec(ctx, `
-		UPDATE checks SET name = $3, enabled = $4, interval_seconds = $5, timeout_ms = $6, config = $7, regions = $8, updated_at = now()
+		UPDATE checks SET name = $3, enabled = $4, interval_seconds = $5, timeout_ms = $6, config = $7, regions = $8,
+			revision = revision + 1, updated_at = now()
 		WHERE id = $1 AND org_id = $2`,
 		c.ID, c.OrgID, c.Name, c.Enabled, c.IntervalSeconds, c.TimeoutMS, cfg, nonNil(c.Regions))
 	if err == nil && tag.RowsAffected() == 0 {
@@ -68,7 +71,7 @@ func (s *Store) UpdateCheck(ctx context.Context, c Check) error {
 // SetCheckEnabled pauses or resumes a check.
 func (s *Store) SetCheckEnabled(ctx context.Context, orgID, id int64, enabled bool) error {
 	tag, err := s.pool.Exec(ctx,
-		`UPDATE checks SET enabled = $3, updated_at = now() WHERE id = $1 AND org_id = $2`, id, orgID, enabled)
+		`UPDATE checks SET enabled = $3, revision = revision + 1, updated_at = now() WHERE id = $1 AND org_id = $2`, id, orgID, enabled)
 	if err == nil && tag.RowsAffected() == 0 {
 		return ErrNotFound
 	}
@@ -96,40 +99,49 @@ func (s *Store) DeleteCheck(ctx context.Context, orgID, id int64) error {
 const assignedFilter = `c.enabled AND ($1::bigint IS NULL OR c.org_id = $1)
 	AND (cardinality(c.regions) = 0 OR $2::text = ANY (c.regions))`
 
-// AssignmentSnapshot identifies the exact set of checks assigned to an
-// agent: a hash over (id, updated_at) of every assigned check. Any edit,
-// pause, deletion or region change produces a different snapshot.
-func (s *Store) AssignmentSnapshot(ctx context.Context, a Agent) (snapshot string, count int, err error) {
-	err = s.pool.QueryRow(ctx, `
-		SELECT coalesce(md5(string_agg(c.id::text || ':' || (extract(epoch FROM c.updated_at) * 1e6)::bigint::text, ',' ORDER BY c.id)), ''),
-		       count(*)
-		FROM checks c WHERE `+assignedFilter, a.OrgID, a.Region).Scan(&snapshot, &count)
-	return snapshot, count, err
-}
-
-// ChecksForAgent returns up to limit assigned checks with id > afterID, in
-// id order. limit <= 0 returns all of them.
-func (s *Store) ChecksForAgent(ctx context.Context, a Agent, afterID int64, limit int) ([]Check, error) {
-	q := `SELECT ` + prefixed("c", checkCols) + ` FROM checks c WHERE ` + assignedFilter + ` AND c.id > $3 ORDER BY c.id`
-	args := []any{a.OrgID, a.Region, afterID}
-	if limit > 0 {
-		q += ` LIMIT $4`
-		args = append(args, limit)
-	}
-	rows, err := s.pool.Query(ctx, q, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []Check
-	for rows.Next() {
-		c, err := scanCheck(rows)
+// AssignmentPage reads one page of an agent's assignment consistently.
+//
+// Inside a single read-only REPEATABLE READ transaction it computes the
+// snapshot (a hash over id:revision of every assigned check) and passes it
+// to onSnapshot; if that returns false nothing else is read. Otherwise it
+// streams assigned checks with id > afterID in id order to onCheck until
+// onCheck returns false, reading at most limit rows (limit <= 0: no limit).
+// Rows are scanned one at a time, so stopping early bounds memory.
+func (s *Store) AssignmentPage(ctx context.Context, a Agent, afterID int64, limit int,
+	onSnapshot func(snapshot string) bool, onCheck func(Check) (more bool)) error {
+	return pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+		var snapshot string
+		err := tx.QueryRow(ctx, `
+			SELECT coalesce(md5(string_agg(c.id::text || ':' || c.revision::text, ',' ORDER BY c.id)), '')
+			FROM checks c WHERE `+assignedFilter, a.OrgID, a.Region).Scan(&snapshot)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		out = append(out, c)
-	}
-	return out, rows.Err()
+		if !onSnapshot(snapshot) {
+			return nil
+		}
+		q := `SELECT ` + prefixed("c", checkCols) + ` FROM checks c WHERE ` + assignedFilter + ` AND c.id > $3 ORDER BY c.id`
+		args := []any{a.OrgID, a.Region, afterID}
+		if limit > 0 {
+			q += ` LIMIT $4`
+			args = append(args, limit)
+		}
+		rows, err := tx.Query(ctx, q, args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			c, err := scanCheck(rows)
+			if err != nil {
+				return err
+			}
+			if !onCheck(c) {
+				break
+			}
+		}
+		return rows.Err()
+	})
 }
 
 // prefixed qualifies a comma-separated column list with a table alias.

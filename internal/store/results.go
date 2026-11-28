@@ -116,6 +116,7 @@ type SeriesBucket struct {
 	AgentID  int64
 	Bucket   int64    // unix seconds, start of bucket
 	AvgMS    *float64 // mean total time of successful runs; nil if none
+	OKRuns   int      // successful runs behind AvgMS (for weighted merging)
 	Failures int
 }
 
@@ -126,6 +127,7 @@ func (s *Store) Series(ctx context.Context, orgID, checkID int64, since time.Tim
 		SELECT r.agent_id,
 		       (floor(extract(epoch FROM r.started_at) / $4) * $4)::bigint AS bucket,
 		       avg(r.total_ms) FILTER (WHERE r.ok),
+		       count(*) FILTER (WHERE r.ok),
 		       count(*) FILTER (WHERE NOT r.ok)
 		FROM results r JOIN checks c ON c.id = r.check_id
 		WHERE r.check_id = $1 AND c.org_id = $2 AND r.started_at > $3
@@ -134,15 +136,19 @@ func (s *Store) Series(ctx context.Context, orgID, checkID int64, since time.Tim
 	if err != nil {
 		return nil, err
 	}
+	return scanBuckets(rows)
+}
+
+func scanBuckets(rows pgx.Rows) ([]SeriesBucket, error) {
 	defer rows.Close()
 	var out []SeriesBucket
 	for rows.Next() {
 		var b SeriesBucket
-		var fails int64
-		if err := rows.Scan(&b.AgentID, &b.Bucket, &b.AvgMS, &fails); err != nil {
+		var ok, fails int64
+		if err := rows.Scan(&b.AgentID, &b.Bucket, &b.AvgMS, &ok, &fails); err != nil {
 			return nil, err
 		}
-		b.Failures = int(fails)
+		b.OKRuns, b.Failures = int(ok), int(fails)
 		out = append(out, b)
 	}
 	return out, rows.Err()

@@ -18,34 +18,65 @@
 </div>
 
 <nav class="ranges">
-  {{range .Data.Ranges}}<a href="?range={{.}}"{{if eq . $.Data.Range}} aria-current="page"{{end}}>{{.}}</a>{{end}}
+  {{range .Data.Ranges}}<a href="?range={{.}}&group={{$.Data.Group}}"{{if eq . $.Data.Range}} aria-current="page"{{end}}>{{.}}</a>{{end}}
 </nav>
 
 <article>
-  <header><strong>Response time</strong> <span class="muted small">· failed runs shown as red bars</span></header>
-  <div id="chart" class="chart" data-src="/checks/{{$c.ID}}/series.json?range={{.Data.Range}}"></div>
+  <header>
+    <strong>Response time</strong> <span class="muted small">· failed runs shown as red bars{{if .Data.Rollups}} · hourly rollups{{end}}</span>
+    <span class="group-toggle small">
+      <a href="?range={{.Data.Range}}&group=region"{{if eq .Data.Group "region"}} aria-current="page"{{end}}>by region</a> ·
+      <a href="?range={{.Data.Range}}&group=agent"{{if eq .Data.Group "agent"}} aria-current="page"{{end}}>by agent</a>
+    </span>
+  </header>
+  <div id="chart" class="chart" data-src="/checks/{{$c.ID}}/series.json?range={{.Data.Range}}&group={{.Data.Group}}"></div>
 </article>
 
 <article>
-  <header><strong>By agent</strong> <span class="muted small">· last {{.Data.Range}}</span></header>
-  {{if .Data.Stats}}
+  <header><strong>By region</strong> <span class="muted small">· last {{.Data.Range}}{{if .Data.Rollups}} · p50/p95 approximated from hourly rollups{{end}}</span></header>
+  {{if .Data.Regions}}
   <div class="overflow-auto">
-  <table>
-    <thead><tr><th>Agent</th><th>Status</th><th>Uptime</th><th>p50</th><th>p95</th><th>DNS</th><th>Connect</th><th>TLS</th><th>TTFB</th><th>Runs</th></tr></thead>
+  <table class="regions-table">
+    <thead><tr><th>Region</th><th>Uptime</th><th>p50</th><th>p95</th><th>Mean</th><th class="phase-col">Where the time goes (mean of successful runs)</th><th>Runs</th></tr></thead>
     <tbody>
-    {{range .Data.Stats}}
+    {{range .Data.Regions}}
     <tr>
-      <td>{{.AgentName}}{{if .AgentRegion}} <span class="muted small">{{.AgentRegion}}</span>{{end}}</td>
-      <td>{{if .LastOK}}<span class="badge up">up</span>{{else}}<span class="badge down">down</span>{{end}}</td>
+      <td>{{.Name}} <span class="muted small">{{.Agents}} agent{{if ne .Agents 1}}s{{end}}</span></td>
       <td>{{printf "%.2f" .Uptime}}%</td>
-      <td>{{ms .P50ms}}</td><td>{{ms .P95ms}}</td>
-      <td>{{ms .AvgDNSms}}</td><td>{{ms .AvgConnms}}</td><td>{{ms .AvgTLSms}}</td><td>{{ms .AvgTTFBms}}</td>
-      <td>{{.Count}}</td>
+      <td>{{ms .P50ms}}</td><td>{{ms .P95ms}}</td><td>{{ms .AvgMS}}</td>
+      <td class="phase-col">
+        <div class="phases" role="img" aria-label="DNS {{ms .DNSms}}, connect {{ms .Connectms}}, TLS {{ms .TLSms}}, server {{ms .ServerMS}}, transfer {{ms .XferMS}}">
+          <span class="ph dns" style="width: {{printf "%.2f" .DNSPct}}%" title="DNS {{ms .DNSms}}"></span><span class="ph connect" style="width: {{printf "%.2f" .ConnectPct}}%" title="Connect {{ms .Connectms}}"></span><span class="ph tls" style="width: {{printf "%.2f" .TLSPct}}%" title="TLS {{ms .TLSms}}"></span><span class="ph server" style="width: {{printf "%.2f" .ServerPct}}%" title="Server {{ms .ServerMS}}"></span><span class="ph xfer" style="width: {{printf "%.2f" .XferPct}}%" title="Transfer {{ms .XferMS}}"></span>
+        </div>
+      </td>
+      <td>{{.Runs}}</td>
     </tr>
     {{end}}
     </tbody>
   </table>
   </div>
+  <p class="legend small muted"><span class="ph dns"></span> DNS <span class="ph connect"></span> connect <span class="ph tls"></span> TLS <span class="ph server"></span> server (TTFB minus the rest) <span class="ph xfer"></span> transfer</p>
+
+  <details>
+    <summary class="small">By agent</summary>
+    <div class="overflow-auto">
+    <table>
+      <thead><tr><th>Agent</th><th>Status</th><th>Uptime</th><th>p50</th><th>p95</th><th>DNS</th><th>Connect</th><th>TLS</th><th>TTFB</th><th>Runs</th></tr></thead>
+      <tbody>
+      {{range .Data.Stats}}
+      <tr>
+        <td>{{.AgentName}}{{if .AgentRegion}} <span class="muted small">{{.AgentRegion}}</span>{{end}}</td>
+        <td>{{if .LastOK}}<span class="badge up">up</span>{{else}}<span class="badge down">down</span>{{end}}</td>
+        <td>{{printf "%.2f" .Uptime}}%</td>
+        <td>{{ms .P50ms}}</td><td>{{ms .P95ms}}</td>
+        <td>{{ms .AvgDNSms}}</td><td>{{ms .AvgConnms}}</td><td>{{ms .AvgTLSms}}</td><td>{{ms .AvgTTFBms}}</td>
+        <td>{{.Count}}</td>
+      </tr>
+      {{end}}
+      </tbody>
+    </table>
+    </div>
+  </details>
   {{else}}<p class="muted">No results in this period yet.</p>{{end}}
   {{with .Data.TLSExpiresAt}}<p class="small {{if lt (daysUntil .) 14}}error{{else}}muted{{end}}">TLS certificate expires {{date .}} ({{daysUntil .}} days).</p>{{end}}
 </article>

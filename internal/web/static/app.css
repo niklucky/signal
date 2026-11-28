@@ -57,3 +57,17 @@ nav .brand { font-weight: 700; display: inline-flex; align-items: center; gap: .
 .assertions .fail { color: var(--sig-down); }
 .token-box pre { white-space: pre-wrap; word-break: break-all; }
 footer { margin-top: 2rem; }
+
+/* region phase bars */
+.group-toggle { float: right; }
+.group-toggle a[aria-current] { font-weight: 700; text-decoration: underline; }
+.phase-col { min-width: 16rem; width: 40%; }
+.phases { display: flex; height: .9rem; border-radius: 3px; overflow: hidden; background: color-mix(in srgb, var(--sig-muted) 15%, transparent); }
+.ph { display: inline-block; height: 100%; }
+.legend .ph { width: .8rem; height: .8rem; border-radius: 2px; vertical-align: middle; margin-left: .75rem; }
+.legend .ph:first-child { margin-left: 0; }
+.ph.dns { background: #8e44ad; }
+.ph.connect { background: #16a2b8; }
+.ph.tls { background: #d68a1f; }
+.ph.server { background: #3c71f7; }
+.ph.xfer { background: #1f9d55; }

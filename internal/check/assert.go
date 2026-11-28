@@ -27,10 +27,11 @@ const maxActualLen = 200
 
 func evaluate(a Assertion, r *response) AssertionResult {
 	res := AssertionResult{Assertion: a}
-	// Schemas are often large; keep results small.
+	// Keep results small: schemas are dropped, other values truncated.
 	if a.Source == SourceJSONSchema {
 		res.Value = ""
 	}
+	res.Value = truncate(res.Value, maxActualLen)
 	actual, present, err := extract(a, r)
 	if err != nil {
 		res.Message = err.Error()
@@ -47,7 +48,7 @@ func evaluate(a Assertion, r *response) AssertionResult {
 		return res
 	}
 
-	ok, err := compare(a.Source, a.Op, actual, present, a.Value)
+	ok, err := compare(a.Source, a.Op, actual, present, a.Value, isNumeric(a, r))
 	if err != nil {
 		res.Message = err.Error()
 		return res
@@ -89,7 +90,20 @@ func extract(a Assertion, r *response) (actual string, present bool, err error) 
 	return "", false, fmt.Errorf("unknown assertion source %q", a.Source)
 }
 
-func compare(source, op, actual string, present bool, expected string) (bool, error) {
+// isNumeric reports whether eq/neq should compare as numbers: always for
+// status code and response time, and for JSON only when the value is a JSON
+// number. Text sources compare exactly, so "00123" != "123".
+func isNumeric(a Assertion, r *response) bool {
+	switch a.Source {
+	case SourceStatusCode, SourceResponseTime:
+		return true
+	case SourceJSON:
+		return gjson.GetBytes(r.body, a.Path).Type == gjson.Number
+	}
+	return false
+}
+
+func compare(source, op, actual string, present bool, expected string, numeric bool) (bool, error) {
 	switch op {
 	case OpExists:
 		return present, nil
@@ -104,7 +118,7 @@ func compare(source, op, actual string, present bool, expected string) (bool, er
 	switch op {
 	case OpEq, OpNeq:
 		eq := actual == expected
-		if !eq {
+		if !eq && numeric {
 			// 1 == 1.0 for numeric sources and JSON numbers.
 			if a, err1 := strconv.ParseFloat(actual, 64); err1 == nil {
 				if e, err2 := strconv.ParseFloat(expected, 64); err2 == nil {

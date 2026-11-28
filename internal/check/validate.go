@@ -22,6 +22,7 @@ const (
 	MaxHeaders         = 50
 	MaxAssertions      = 50
 	MaxSchemaSize      = 64 << 10
+	MaxAssertionValue  = 4 << 10
 )
 
 var allowedMethods = []string{
@@ -149,6 +150,9 @@ func validateAssertion(a Assertion) error {
 	if !slices.Contains(ops, a.Op) {
 		return fmt.Errorf("operator %q is not supported for %s", a.Op, a.Source)
 	}
+	if a.Source != SourceJSONSchema && len(a.Value) > MaxAssertionValue {
+		return fmt.Errorf("value exceeds %d bytes", MaxAssertionValue)
+	}
 	switch a.Source {
 	case SourceHeader:
 		if !httpguts.ValidHeaderFieldName(a.Path) {
@@ -180,7 +184,7 @@ func validateAssertion(a Assertion) error {
 			return err
 		}
 	case OpLt, OpLte, OpGt, OpGte:
-		if _, err := compare(a.Source, a.Op, "0", true, a.Value); err != nil {
+		if _, err := compare(a.Source, a.Op, "0", true, a.Value, true); err != nil {
 			return err
 		}
 	}

@@ -26,6 +26,7 @@ Back up `SIGNAL_SECRET_KEY` somewhere safe. Without it, stored secret headers ca
 `.github/workflows/deploy.yml` SSHes into the host and runs `docker compose pull && up -d` with the chosen image tag. Configure it under **Settings → Environments → production**:
 
 - Required reviewers (so a deploy needs approval).
+- Deployment branches: **Selected branches → `main`** only. Otherwise a run of the workflow file from an unreviewed branch could get the SSH key once approved. The workflow also refuses non-`main` refs.
 - Secrets: `DEPLOY_SSH_KEY` (a key that only the `deploy` user accepts) and `DEPLOY_KNOWN_HOSTS` (`ssh-keyscan -t ed25519 your.host`).
 - Variables: `DEPLOY_HOST`, `DEPLOY_USER`.
 

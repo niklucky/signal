@@ -97,6 +97,9 @@ type AssertionResult struct {
 
 // Result is the outcome of one check execution, reported by an agent.
 type Result struct {
+	// RunID uniquely identifies one execution so a batch retried after a
+	// lost acknowledgement is not stored twice. Optional for old agents.
+	RunID        string            `json:"run_id,omitempty"`
 	CheckID      int64             `json:"check_id"`
 	StartedAt    time.Time         `json:"started_at"`
 	OK           bool              `json:"ok"`

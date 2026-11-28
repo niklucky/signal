@@ -20,12 +20,22 @@ var blockedPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("64:ff9b::/96"),    // NAT64, can map to private v4
 	netip.MustParsePrefix("64:ff9b:1::/48"),  // local-use NAT64
 	netip.MustParsePrefix("2001:db8::/32"),   // documentation
+	netip.MustParsePrefix("::ffff:0:0:0/96"), // IPv4-translated (SIIT)
+	netip.MustParsePrefix("100::/64"),        // discard-only
+	netip.MustParsePrefix("2001::/32"),       // Teredo, embeds IPv4
+	netip.MustParsePrefix("2002::/16"),       // 6to4, embeds IPv4
+	netip.MustParsePrefix("fec0::/10"),       // deprecated site-local
+	// Cloud platform endpoints on otherwise public addresses.
+	netip.MustParsePrefix("168.63.129.16/32"), // Azure WireServer / host DNS
 }
 
 // IsPublicAddr reports whether ip is a globally routable unicast address.
 // Loopback, private, link-local (incl. cloud metadata 169.254.169.254),
 // multicast and reserved ranges are not public.
 func IsPublicAddr(ip netip.Addr) bool {
+	if ip.Zone() != "" {
+		return false // scoped addresses are link-local by definition
+	}
 	ip = ip.Unmap()
 	if !ip.IsValid() || ip.IsLoopback() || ip.IsPrivate() || ip.IsUnspecified() ||
 		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||

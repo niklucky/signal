@@ -128,7 +128,8 @@ func TestIsPublicAddr(t *testing.T) {
 		"127.0.0.1": false, "10.1.2.3": false, "172.16.0.1": false, "192.168.1.1": false,
 		"169.254.169.254": false, "100.64.0.1": false, "0.0.0.0": false, "::1": false,
 		"fe80::1": false, "fd00::1": false, "::ffff:127.0.0.1": false, "64:ff9b::a00:1": false,
-		"224.0.0.1": false, "255.255.255.255": false,
+		"224.0.0.1": false, "255.255.255.255": false, "168.63.129.16": false,
+		"fe80::1%eth0": false, "2606:4700::1111%eth0": false, "64:ff9b::a00:1%eth0": false,
 	}
 	for addr, want := range cases {
 		if got := IsPublicAddr(netip.MustParseAddr(addr)); got != want {
@@ -144,7 +145,7 @@ func TestStatusCodeIn(t *testing.T) {
 	}{
 		{"200", "200-299", true}, {"304", "200-299,304", true}, {"404", "200-299,304", false}, {"201", "201", true},
 	} {
-		got, err := compare(SourceStatusCode, OpIn, tc.code, true, tc.expr)
+		got, err := compare(SourceStatusCode, OpIn, tc.code, true, tc.expr, true)
 		if err != nil || got != tc.want {
 			t.Errorf("in(%s, %s) = %v, %v", tc.code, tc.expr, got, err)
 		}
@@ -178,5 +179,80 @@ func TestValidate(t *testing.T) {
 	}
 	if err := spec("https://example.com/api?x=1").Validate(); err != nil {
 		t.Errorf("unexpected error: %v", err)
+	}
+}
+
+func TestRedirectStripsSecretsCrossOrigin(t *testing.T) {
+	var gotSecret, gotPlain, gotAuth string
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotSecret, gotPlain, gotAuth = r.Header.Get("X-Api-Key"), r.Header.Get("X-Trace"), r.Header.Get("Authorization")
+	}))
+	defer other.Close()
+	sameSecret := ""
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/same":
+			http.Redirect(w, r, "/landing", http.StatusFound)
+		case "/landing":
+			sameSecret = r.Header.Get("X-Api-Key")
+		default:
+			http.Redirect(w, r, other.URL, http.StatusFound)
+		}
+	}))
+	defer origin.Close()
+
+	s := spec(origin.URL + "/away")
+	s.HTTP.FollowRedirects = true
+	// Same host, different port: Go itself would forward Authorization here.
+	s.HTTP.Headers = []Header{{Name: "X-Api-Key", Value: "k", Secret: true}, {Name: "X-Trace", Value: "t"}, {Name: "Authorization", Value: "Bearer plain"}}
+	if res := Run(context.Background(), s, allowLocal); !res.OK {
+		t.Fatalf("unexpected failure: %s", res.Error)
+	}
+	if gotSecret != "" || gotAuth != "" || gotPlain != "t" {
+		t.Fatalf("cross-origin redirect: secret=%q plain=%q", gotSecret, gotPlain)
+	}
+	s.HTTP.URL = origin.URL + "/same"
+	Run(context.Background(), s, allowLocal)
+	if sameSecret != "k" {
+		t.Fatalf("same-origin redirect should keep secret, got %q", sameSecret)
+	}
+}
+
+func TestTruncatedBodyFails(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "1000")
+		w.WriteHeader(200)
+		w.Write([]byte(strings.Repeat("a", 100)))
+		conn, _, _ := w.(http.Hijacker).Hijack()
+		conn.Close()
+	}))
+	defer srv.Close()
+	opts := allowLocal
+	opts.MaxBody = 10
+	if res := Run(context.Background(), spec(srv.URL), opts); res.OK || !strings.Contains(res.Error, "reading body") {
+		t.Fatalf("expected body read failure, got %+v", res)
+	}
+}
+
+func TestEqualitySemantics(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Id", "00123")
+		w.Write([]byte(`{"n":2,"s":"00123"}`))
+	}))
+	defer srv.Close()
+	for _, tc := range []struct {
+		a    Assertion
+		want bool
+	}{
+		{Assertion{Source: SourceHeader, Path: "X-Id", Op: OpEq, Value: "123"}, false},
+		{Assertion{Source: SourceHeader, Path: "X-Id", Op: OpEq, Value: "00123"}, true},
+		{Assertion{Source: SourceJSON, Path: "s", Op: OpEq, Value: "123"}, false},
+		{Assertion{Source: SourceJSON, Path: "n", Op: OpEq, Value: "2.0"}, true},
+		{Assertion{Source: SourceStatusCode, Op: OpEq, Value: "200.0"}, true},
+	} {
+		res := Run(context.Background(), spec(srv.URL, tc.a), allowLocal)
+		if res.OK != tc.want {
+			t.Errorf("%+v: ok=%v, want %v (%s)", tc.a, res.OK, tc.want, res.Error)
+		}
 	}
 }

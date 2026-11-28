@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -22,6 +23,9 @@ var ErrPrivateTarget = errors.New("target address is not public")
 // DefaultMaxBody is how much of a response body is read and kept for
 // assertions. Anything beyond is discarded (and counted in BodySize).
 const DefaultMaxBody = 1 << 20
+
+// maxDrain bounds how much is read past MaxBody.
+const maxDrain = 32 << 20
 
 // maxRedirects caps redirect chains when FollowRedirects is set.
 const maxRedirects = 10
@@ -90,12 +94,25 @@ func runHTTP(ctx context.Context, s *Spec, opts RunOptions) Result {
 	defer transport.CloseIdleConnections()
 	client := &http.Client{
 		Transport: transport,
-		CheckRedirect: func(_ *http.Request, via []*http.Request) error {
+		CheckRedirect: func(next *http.Request, via []*http.Request) error {
 			if !cfg.FollowRedirects {
 				return http.ErrUseLastResponse
 			}
 			if len(via) >= maxRedirects {
 				return fmt.Errorf("stopped after %d redirects", maxRedirects)
+			}
+			// Go forwards custom headers on redirects, and Authorization/
+			// Cookie to subdomains and across https→http downgrades. Never
+			// send credentials to another origin (scheme, host or port).
+			if origin(next.URL) != origin(via[0].URL) {
+				for _, h := range cfg.Headers {
+					if h.Secret {
+						next.Header.Del(h.Name)
+					}
+				}
+				for _, h := range []string{"Authorization", "Proxy-Authorization", "Cookie"} {
+					next.Header.Del(h)
+				}
 			}
 			return nil
 		},
@@ -115,7 +132,17 @@ func runHTTP(ctx context.Context, s *Spec, opts RunOptions) Result {
 	defer resp.Body.Close()
 
 	buf, readErr := io.ReadAll(io.LimitReader(resp.Body, opts.MaxBody))
-	extra, _ := io.Copy(io.Discard, resp.Body)
+	var extra int64
+	if readErr == nil {
+		// Read the rest (bounded, to defuse gzip bombs and endless streams)
+		// so a response that stalls or breaks after the kept prefix is
+		// reported as a failure, not as healthy. Past the bound we stop and
+		// BodySize becomes a lower bound.
+		extra, readErr = io.CopyN(io.Discard, resp.Body, maxDrain)
+		if errors.Is(readErr, io.EOF) {
+			readErr = nil
+		}
+	}
 	total := time.Since(start)
 	res.Timings = t.timings(total)
 	res.StatusCode = resp.StatusCode
@@ -154,12 +181,19 @@ func runHTTP(ctx context.Context, s *Spec, opts RunOptions) Result {
 	return res
 }
 
+// origin returns scheme://host:port with the default port made explicit.
+func origin(u *url.URL) string {
+	port := u.Port()
+	if port == "" {
+		port = map[string]string{"http": "80", "https": "443"}[u.Scheme]
+	}
+	return u.Scheme + "://" + strings.ToLower(u.Hostname()) + ":" + port
+}
+
 func describeError(err error, timeout time.Duration) string {
 	if errors.Is(err, ErrPrivateTarget) {
-		var opErr *net.OpError
-		if errors.As(err, &opErr) && opErr.Err != nil {
-			return "blocked: " + opErr.Err.Error()
-		}
+		// Don't reveal the resolved address: tenants on shared agents could
+		// otherwise map internal DNS names.
 		return "blocked: " + ErrPrivateTarget.Error()
 	}
 	if errors.Is(err, context.DeadlineExceeded) || isTimeout(err) {

@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/niklucky/signal/internal/check"
@@ -113,6 +114,17 @@ func TestEndToEnd(t *testing.T) {
 	resp, _ := http.Get(e.srv.URL + "/")
 	if resp.Request.URL.Path != "/login" {
 		t.Fatalf("expected redirect to login, got %s", resp.Request.URL)
+	}
+
+	// A secret with a newline is rejected before encryption, and typed
+	// secrets are not echoed back on the error page.
+	resp, _ = alice.PostForm(e.srv.URL+"/checks", url.Values{"name": {"x"}, "method": {"GET"}, "url": {"https://example.com"},
+		"interval_seconds": {"60"}, "timeout_ms": {"5000"},
+		"header_name": {"X-Key"}, "header_value": {"line1\nline2-TOPSECRET"}, "header_secret": {"1"}})
+	b0, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnprocessableEntity || strings.Contains(string(b0), "TOPSECRET") {
+		t.Fatalf("secret header with newline: status %d, echoed=%v", resp.StatusCode, strings.Contains(string(b0), "TOPSECRET"))
 	}
 
 	// Validation errors re-render the form.
@@ -227,11 +239,23 @@ func TestEndToEnd(t *testing.T) {
 		t.Fatalf("bob's agent wrote alice's results")
 	}
 
-	resp = agentReq(t, "POST", e.srv.URL+"/api/agent/v1/results", aliceToken, strings.NewReader(string(payload)), nil)
-	json.NewDecoder(resp.Body).Decode(&rr)
-	resp.Body.Close()
-	if rr.Accepted != 1 {
-		t.Fatalf("expected 1 accepted result, got %d", rr.Accepted)
+	// NUL bytes and invalid UTF-8 from a binary body must not break the batch.
+	res.RunID = "run-1"
+	res.Assertions = append(res.Assertions, check.AssertionResult{
+		Assertion: check.Assertion{Source: check.SourceBody, Op: check.OpContains, Value: "x"},
+		OK:        true, Actual: "bin\x00ary\xff",
+	})
+	payload, _ = json.Marshal(server.ResultsRequest{Results: []check.Result{res}})
+	for i, want := range []int{1, 0} { // the retry of the same run is not stored twice
+		resp = agentReq(t, "POST", e.srv.URL+"/api/agent/v1/results", aliceToken, strings.NewReader(string(payload)), nil)
+		json.NewDecoder(resp.Body).Decode(&rr)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || rr.Accepted != want {
+			t.Fatalf("post %d: got status %d, accepted %d, want %d", i, resp.StatusCode, rr.Accepted, want)
+		}
+	}
+	if stored, _ := e.st.RecentResults(ctx, aliceOrg.ID, checkID, 10); len(stored) != 1 {
+		t.Fatalf("expected 1 stored result after retry, got %d", len(stored))
 	}
 
 	// The result shows on the dashboard and detail page; the chart has data.
@@ -279,15 +303,33 @@ func TestEndToEnd(t *testing.T) {
 func TestLoginRateLimit(t *testing.T) {
 	e := setup(t)
 	e.user(t, "carol@example.com")
-	var last int
-	for range 11 {
-		resp, _ := http.PostForm(e.srv.URL+"/login", url.Values{"email": {"carol@example.com"}, "password": {"wrong password!"}})
-		b, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		last = resp.StatusCode
-		if strings.Contains(string(b), "Too many") {
-			return
-		}
+	// A parallel burst must not get more than 10 password comparisons.
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	invalid, limited := 0, 0
+	for range 20 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			resp, err := http.PostForm(e.srv.URL+"/login", url.Values{"email": {"carol@example.com"}, "password": {"wrong password!"}})
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			b, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case strings.Contains(string(b), "Too many"):
+				limited++
+			case strings.Contains(string(b), "Invalid email"):
+				invalid++
+			}
+		}()
 	}
-	t.Fatalf("no rate limit after 11 failures (last status %d)", last)
+	wg.Wait()
+	if invalid > 10 || limited < 10 {
+		t.Fatalf("burst not limited: %d compared, %d limited", invalid, limited)
+	}
 }

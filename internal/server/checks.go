@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/net/http/httpguts"
+
 	"github.com/niklucky/signal/internal/check"
 	"github.com/niklucky/signal/internal/secret"
 	"github.com/niklucky/signal/internal/store"
@@ -106,6 +108,7 @@ func (s *Server) renderForm(w http.ResponseWriter, r *http.Request, status int, 
 	if f.ID != 0 {
 		title = "Edit " + f.Name
 	}
+	w.Header().Set("Cache-Control", "no-store")
 	s.render(w, r, status, "check_form", title, "checks", formPage{
 		Form: f, Methods: check.Methods(), SourceOpsJSON: sourceOpsJSON,
 		MinInterval: check.MinIntervalSeconds, MinTimeout: check.MinTimeoutMS, MaxTimeout: check.MaxTimeoutMS,
@@ -183,6 +186,11 @@ func (s *Server) parseCheckForm(r *http.Request, existing *store.Check) (checkFo
 		}
 		row := headerRow{Name: name, Value: value, Secret: isSecret}
 		h := check.Header{Name: name, Value: value, Secret: isSecret}
+		// Validate the plaintext: after encryption the value is always a
+		// valid header value, even when the secret itself is not.
+		if !httpguts.ValidHeaderFieldValue(value) {
+			problems = append(problems, "invalid value for header "+name)
+		}
 		if isSecret {
 			if value == "" {
 				enc, ok := stored[strings.ToLower(name)]
@@ -239,6 +247,15 @@ func (s *Server) parseCheckForm(r *http.Request, existing *store.Check) (checkFo
 			return f, c, err
 		}
 		problems = append(problems, ve.Problems...)
+	}
+	if len(problems) > 0 {
+		// Don't echo newly typed secrets back into the HTML.
+		for i := range f.Headers {
+			if f.Headers[i].Secret && !f.Headers[i].HasStored && f.Headers[i].Value != "" {
+				f.Headers[i].Value = ""
+				problems = append(problems, "re-enter the value of secret header "+f.Headers[i].Name)
+			}
+		}
 	}
 	f.Errors = problems
 	return f, c, nil
@@ -473,8 +490,8 @@ func (s *Server) handleCheckSeries(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, dur := parseRange(r)
-	since := time.Now().Add(-dur)
-	points, err := s.store.Series(ctx, orgID, id, since)
+	bucket := max(int64(c.IntervalSeconds), int64(dur.Seconds())/600)
+	points, err := s.store.Series(ctx, orgID, id, time.Now().Add(-dur), bucket)
 	if err != nil {
 		s.serverError(w, r, err)
 		return
@@ -486,11 +503,11 @@ func (s *Server) handleCheckSeries(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
-	json.NewEncoder(w).Encode(bucketSeries(points, agents, int64(c.IntervalSeconds), dur))
+	json.NewEncoder(w).Encode(alignSeries(points, agents))
 }
 
-func bucketSeries(points []store.SeriesPoint, agents []store.Agent, intervalSec int64, dur time.Duration) seriesJSON {
-	bucket := max(intervalSec, int64(dur.Seconds())/600)
+// alignSeries puts per-agent buckets on a common time axis for uPlot.
+func alignSeries(points []store.SeriesBucket, agents []store.Agent) seriesJSON {
 	names := map[int64]string{}
 	for _, a := range agents {
 		names[a.ID] = a.Name
@@ -498,30 +515,18 @@ func bucketSeries(points []store.SeriesPoint, agents []store.Agent, intervalSec 
 			names[a.ID] += " (" + a.Region + ")"
 		}
 	}
-	type acc struct {
-		sum float64
-		n   int
-	}
-	sums := map[int64]map[int64]*acc{} // agent -> bucket -> acc
+	avg := map[int64]map[int64]float64{} // agent -> bucket -> ms
 	fails := map[int64]int{}
 	buckets := map[int64]bool{}
 	for _, p := range points {
-		b := p.StartedAt.Unix() / bucket * bucket
-		buckets[b] = true
-		if !p.OK {
-			fails[b]++
-			continue
+		buckets[p.Bucket] = true
+		fails[p.Bucket] += p.Failures
+		if p.AvgMS != nil {
+			if avg[p.AgentID] == nil {
+				avg[p.AgentID] = map[int64]float64{}
+			}
+			avg[p.AgentID][p.Bucket] = *p.AvgMS
 		}
-		if sums[p.AgentID] == nil {
-			sums[p.AgentID] = map[int64]*acc{}
-		}
-		a := sums[p.AgentID][b]
-		if a == nil {
-			a = &acc{}
-			sums[p.AgentID][b] = a
-		}
-		a.sum += p.TotalMS
-		a.n++
 	}
 	out := seriesJSON{X: make([]int64, 0, len(buckets)), Series: []seriesLine{}}
 	for b := range buckets {
@@ -529,8 +534,8 @@ func bucketSeries(points []store.SeriesPoint, agents []store.Agent, intervalSec 
 	}
 	slices.Sort(out.X)
 
-	agentIDs := make([]int64, 0, len(sums))
-	for id := range sums {
+	agentIDs := make([]int64, 0, len(avg))
+	for id := range avg {
 		agentIDs = append(agentIDs, id)
 	}
 	sort.Slice(agentIDs, func(i, j int) bool { return names[agentIDs[i]] < names[agentIDs[j]] })
@@ -541,8 +546,7 @@ func bucketSeries(points []store.SeriesPoint, agents []store.Agent, intervalSec 
 		}
 		line := seriesLine{Label: label, Data: make([]*float64, len(out.X))}
 		for i, b := range out.X {
-			if a := sums[id][b]; a != nil {
-				v := a.sum / float64(a.n)
+			if v, ok := avg[id][b]; ok {
 				line.Data[i] = &v
 			}
 		}

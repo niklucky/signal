@@ -20,7 +20,10 @@ services:
     image: ghcr.io/niklucky/signal-server:${SIGNAL_TAG:-edge}
     restart: unless-stopped
     environment:
-      SIGNAL_DATABASE_URL: postgres://signal:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@db:5432/signal?sslmode=disable
+      # Password passed separately (pgx reads PGPASSWORD) so characters like
+      # "/" or "@" never need URL-encoding.
+      SIGNAL_DATABASE_URL: postgres://signal@db:5432/signal?sslmode=disable
+      PGPASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
       SIGNAL_SECRET_KEY: ${SIGNAL_SECRET_KEY:?set SIGNAL_SECRET_KEY in .env}
       SIGNAL_BASE_URL: https://${SIGNAL_DOMAIN}
       SIGNAL_LISTEN: ":8080"

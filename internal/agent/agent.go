@@ -8,6 +8,8 @@ package agent
 import (
 	"bytes"
 	"context"
+	crand "crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -41,6 +43,7 @@ var (
 	flushSize           = 200
 	maxBuffered         = 10_000
 	maxPerPost          = 1000
+	maxPostBytes        = 4 << 20
 	// initialDelay spreads check start times across their interval.
 	initialDelay = func(interval time.Duration) time.Duration { return rand.N(interval) }
 )
@@ -176,7 +179,11 @@ func (a *Agent) poll(ctx context.Context) error {
 		return nil
 	case http.StatusOK:
 	case http.StatusUnauthorized:
-		return errors.New("server rejected the agent token (deleted agent or wrong SIGNAL_AGENT_TOKEN?)")
+		// The agent was deleted or its token revoked: stop running checks
+		// (and using their secret headers) instead of serving a stale set.
+		a.reconcile(ctx, nil)
+		a.etag = ""
+		return errors.New("server rejected the agent token (deleted agent or wrong SIGNAL_AGENT_TOKEN?); all checks stopped")
 	default:
 		return fmt.Errorf("server returned %s", resp.Status)
 	}
@@ -250,6 +257,7 @@ func (a *Agent) runJob(ctx context.Context, s check.Spec) {
 			return
 		}
 		res := check.Run(ctx, &s, a.runOpts)
+		res.RunID = newRunID()
 		<-a.sem
 		if ctx.Err() != nil {
 			return // check removed or agent stopping: the result is meaningless
@@ -268,23 +276,26 @@ func (a *Agent) runJob(ctx context.Context, s check.Spec) {
 // sender batches results and posts them until the results channel closes.
 func (a *Agent) sender() {
 	var buf []check.Result
+	var retryAt time.Time
+	var backoff time.Duration
 	t := time.NewTicker(flushInterval)
 	defer t.Stop()
 	flush := func() {
+		if time.Now().Before(retryAt) {
+			return // still backing off after a failed post
+		}
 		for len(buf) > 0 {
-			n := min(len(buf), maxPerPost)
+			n := batchLen(buf)
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			err := a.post(ctx, buf[:n])
 			cancel()
 			if err != nil {
-				slog.Error("sending results failed; will retry", "err", err, "buffered", len(buf))
-				if len(buf) > maxBuffered {
-					drop := len(buf) - maxBuffered
-					slog.Warn("result buffer full, dropping oldest results", "dropped", drop)
-					buf = buf[drop:]
-				}
+				backoff = min(max(backoff*2, flushInterval), 2*time.Minute)
+				retryAt = time.Now().Add(backoff)
+				slog.Error("sending results failed; will retry", "err", err, "buffered", len(buf), "retry_in", backoff)
 				return
 			}
+			backoff, retryAt = 0, time.Time{}
 			buf = buf[n:]
 		}
 		buf = nil
@@ -293,10 +304,16 @@ func (a *Agent) sender() {
 		select {
 		case res, ok := <-a.results:
 			if !ok {
+				retryAt = time.Time{} // one last attempt on shutdown
 				flush()
 				return
 			}
 			buf = append(buf, res)
+			if len(buf) > maxBuffered {
+				drop := len(buf) - maxBuffered
+				slog.Warn("result buffer full, dropping oldest results", "dropped", drop)
+				buf = buf[drop:]
+			}
 			if len(buf) >= flushSize {
 				flush()
 			}
@@ -304,6 +321,32 @@ func (a *Agent) sender() {
 			flush()
 		}
 	}
+}
+
+// batchLen returns how many leading results fit in one request: at most
+// maxPerPost and maxPostBytes of JSON (the server rejects bodies over 8 MiB).
+// A single oversized result is sent alone and dropped by the server.
+func batchLen(results []check.Result) int {
+	size := 0
+	for i, r := range results {
+		if i >= maxPerPost {
+			return i
+		}
+		b, err := json.Marshal(r)
+		if err == nil {
+			size += len(b) + 1
+		}
+		if size > maxPostBytes && i > 0 {
+			return i
+		}
+	}
+	return len(results)
+}
+
+func newRunID() string {
+	var b [16]byte
+	crand.Read(b[:])
+	return hex.EncodeToString(b[:])
 }
 
 func (a *Agent) post(ctx context.Context, results []check.Result) error {

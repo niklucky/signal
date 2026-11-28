@@ -29,6 +29,14 @@
   });
 
   // --- assertion rows: only offer operators valid for the source ------------
+  var labels = {
+    eq: "equals", neq: "not equals", lt: "<", lte: "≤", gt: ">", gte: "≥", "in": "in",
+    contains: "contains", not_contains: "not contains", matches: "matches regex",
+    exists: "exists", not_exists: "not exists", valid: "is valid"
+  };
+  var needsPath = { header: "Header name", json: "JSON path, e.g. data.items.#" };
+  var noValue = { exists: true, not_exists: true };
+
   var form = document.getElementById("check-form");
   var sourceOps = {};
   if (form) {
@@ -38,14 +46,6 @@
       if (e.target.matches("[data-source]")) syncAssertion(e.target.closest(".row"));
     });
   }
-
-  var labels = {
-    eq: "equals", neq: "not equals", lt: "<", lte: "≤", gt: ">", gte: "≥", "in": "in",
-    contains: "contains", not_contains: "not contains", matches: "matches regex",
-    exists: "exists", not_exists: "not exists", valid: "is valid"
-  };
-  var needsPath = { header: "Header name", json: "JSON path, e.g. data.items.#" };
-  var noValue = { exists: true, not_exists: true };
 
   function syncAssertion(row) {
     if (!row || !row.classList.contains("assertion-row")) return;

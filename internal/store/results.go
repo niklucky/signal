@@ -9,54 +9,53 @@ import (
 	"github.com/niklucky/signal/internal/check"
 )
 
-// InsertResults stores results reported by an agent. Results for checks the
-// agent may not run are silently dropped and not counted.
+// InsertResults stores results reported by an agent and returns how many
+// were stored. Each insert selects from checks with the agent's org filter,
+// so results for checks the agent may not run (or that were just deleted)
+// are skipped, and retried runs are deduplicated by run_id.
 func (s *Store) InsertResults(ctx context.Context, a Agent, results []check.Result) (int, error) {
 	if len(results) == 0 {
 		return 0, nil
 	}
-	allowed := map[int64]bool{}
-	rows, err := s.pool.Query(ctx, `SELECT id FROM checks WHERE $1::bigint IS NULL OR org_id = $1`, a.OrgID)
-	if err != nil {
-		return 0, err
-	}
-	ids, err := pgx.CollectRows(rows, pgx.RowTo[int64])
-	if err != nil {
-		return 0, err
-	}
-	for _, id := range ids {
-		allowed[id] = true
-	}
-
 	batch := &pgx.Batch{}
 	for _, r := range results {
-		if !allowed[r.CheckID] {
-			continue
-		}
 		var assertions []byte
 		if len(r.Assertions) > 0 {
+			var err error
 			if assertions, err = json.Marshal(r.Assertions); err != nil {
 				return 0, err
 			}
 		}
+		var runID *string
+		if r.RunID != "" {
+			runID = &r.RunID
+		}
 		batch.Queue(`INSERT INTO results
-			(check_id, agent_id, started_at, ok, status_code, error, total_ms, dns_ms, connect_ms, tls_ms, ttfb_ms, body_size, tls_expires_at, assertions)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
+			(check_id, agent_id, started_at, ok, status_code, error, total_ms, dns_ms, connect_ms, tls_ms, ttfb_ms, body_size, tls_expires_at, assertions, run_id)
+			SELECT c.id, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15
+			FROM checks c WHERE c.id = $1 AND ($16::bigint IS NULL OR c.org_id = $16)
+			ON CONFLICT (agent_id, run_id) DO NOTHING`,
 			r.CheckID, a.ID, r.StartedAt, r.OK, r.StatusCode, r.Error,
 			r.Timings.TotalMS, r.Timings.DNSMS, r.Timings.ConnectMS, r.Timings.TLSMS, r.Timings.TTFBMS,
-			r.BodySize, r.TLSExpiresAt, assertions)
+			r.BodySize, r.TLSExpiresAt, assertions, runID, a.OrgID)
 	}
-	if batch.Len() == 0 {
-		return 0, nil
-	}
-	n := batch.Len()
-	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		return tx.SendBatch(ctx, batch).Close()
+	stored := 0
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		br := tx.SendBatch(ctx, batch)
+		for range batch.Len() {
+			tag, err := br.Exec()
+			if err != nil {
+				br.Close()
+				return err
+			}
+			stored += int(tag.RowsAffected())
+		}
+		return br.Close()
 	})
 	if err != nil {
 		return 0, err
 	}
-	return n, nil
+	return stored, nil
 }
 
 // StoredResult is a result row with its agent.
@@ -110,34 +109,39 @@ func (s *Store) RecentResults(ctx context.Context, orgID, checkID int64, limit i
 	return out, rows.Err()
 }
 
-// SeriesPoint is one result reduced for charting.
-type SeriesPoint struct {
-	AgentID   int64
-	StartedAt time.Time
-	OK        bool
-	TotalMS   float64
+// SeriesBucket aggregates one agent's results in one time bucket.
+type SeriesBucket struct {
+	AgentID  int64
+	Bucket   int64    // unix seconds, start of bucket
+	AvgMS    *float64 // mean total time of successful runs; nil if none
+	Failures int
 }
 
-// Series returns results since a time for charting, oldest first.
-func (s *Store) Series(ctx context.Context, orgID, checkID int64, since time.Time) ([]SeriesPoint, error) {
+// Series returns per-agent buckets of bucketSec seconds since a time,
+// aggregated in Postgres so only a few hundred rows reach the server.
+func (s *Store) Series(ctx context.Context, orgID, checkID int64, since time.Time, bucketSec int64) ([]SeriesBucket, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT r.agent_id, r.started_at, r.ok, r.total_ms
+		SELECT r.agent_id,
+		       (floor(extract(epoch FROM r.started_at) / $4) * $4)::bigint AS bucket,
+		       avg(r.total_ms) FILTER (WHERE r.ok),
+		       count(*) FILTER (WHERE NOT r.ok)
 		FROM results r JOIN checks c ON c.id = r.check_id
 		WHERE r.check_id = $1 AND c.org_id = $2 AND r.started_at > $3
-		ORDER BY r.started_at`, checkID, orgID, since)
+		GROUP BY 1, 2
+		ORDER BY 2`, checkID, orgID, since, bucketSec)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []SeriesPoint
+	var out []SeriesBucket
 	for rows.Next() {
-		var p SeriesPoint
-		var total float32
-		if err := rows.Scan(&p.AgentID, &p.StartedAt, &p.OK, &total); err != nil {
+		var b SeriesBucket
+		var fails int64
+		if err := rows.Scan(&b.AgentID, &b.Bucket, &b.AvgMS, &fails); err != nil {
 			return nil, err
 		}
-		p.TotalMS = float64(total)
-		out = append(out, p)
+		b.Failures = int(fails)
+		out = append(out, b)
 	}
 	return out, rows.Err()
 }

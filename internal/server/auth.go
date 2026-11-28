@@ -61,6 +61,9 @@ func HashPassword(pw string) (string, error) {
 // time does not reveal which emails exist.
 var dummyHash, _ = bcrypt.GenerateFromPassword([]byte("signal-timing-equalizer"), 12)
 
+// bcryptSlots caps concurrent password comparisons.
+var bcryptSlots = make(chan struct{}, 4)
+
 func (s *Server) requireUser(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		c, err := r.Cookie(s.sessionCookieName())
@@ -100,8 +103,17 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	fail := func(msg string) {
 		s.render(w, r, http.StatusUnauthorized, "login", "Sign in", "", map[string]string{"Error": msg, "Email": email})
 	}
-	if !s.limiter.allow(ip) {
+	// Count the attempt before hashing so a burst of parallel requests
+	// cannot run more comparisons than the limit; success clears it.
+	if !s.limiter.reserve(ip) {
 		fail("Too many failed attempts. Try again in a few minutes.")
+		return
+	}
+	// Bound concurrent bcrypt work so login floods cannot starve the server.
+	select {
+	case bcryptSlots <- struct{}{}:
+		defer func() { <-bcryptSlots }()
+	case <-r.Context().Done():
 		return
 	}
 
@@ -115,7 +127,6 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		hash = dummyHash
 	}
 	if bcrypt.CompareHashAndPassword(hash, []byte(password)) != nil || u.ID == 0 {
-		s.limiter.fail(ip)
 		slog.Warn("failed login", "ip", ip)
 		fail("Invalid email or password.")
 		return
@@ -152,9 +163,13 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) clientIP(r *http.Request) string {
 	if s.cfg.TrustProxy {
-		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-			parts := strings.Split(xff, ",")
-			return strings.TrimSpace(parts[len(parts)-1])
+		// The right-most entry of the last header line is the one our proxy
+		// appended; everything before it is client-controlled.
+		if vals := r.Header.Values("X-Forwarded-For"); len(vals) > 0 {
+			parts := strings.Split(vals[len(vals)-1], ",")
+			if ip := strings.TrimSpace(parts[len(parts)-1]); ip != "" {
+				return ip
+			}
 		}
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
@@ -181,17 +196,8 @@ func newLoginLimiter(max int, window time.Duration) *loginLimiter {
 	return &loginLimiter{max: max, window: window, seen: map[string]*attempts{}}
 }
 
-func (l *loginLimiter) allow(ip string) bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	a, ok := l.seen[ip]
-	if !ok || time.Now().After(a.reset) {
-		return true
-	}
-	return a.n < l.max
-}
-
-func (l *loginLimiter) fail(ip string) {
+// reserve atomically counts an attempt and reports whether it is allowed.
+func (l *loginLimiter) reserve(ip string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := time.Now()
@@ -202,13 +208,22 @@ func (l *loginLimiter) fail(ip string) {
 				delete(l.seen, k)
 			}
 		}
+		// Hard cap under a distributed flood: forget everything rather
+		// than grow without bound (bcryptSlots still bounds CPU).
+		if len(l.seen) > 100_000 {
+			clear(l.seen)
+		}
 	}
 	a, ok := l.seen[ip]
 	if !ok || now.After(a.reset) {
 		a = &attempts{reset: now.Add(l.window)}
 		l.seen[ip] = a
 	}
+	if a.n >= l.max {
+		return false
+	}
 	a.n++
+	return true
 }
 
 func (l *loginLimiter) reset(ip string) {

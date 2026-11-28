@@ -63,9 +63,13 @@ func (s *Server) agentAuth(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+// clip makes an agent-supplied string safe to store: valid UTF-8, no NUL
+// bytes (Postgres rejects them in text and jsonb) and at most n bytes.
 func clip(s string, n int) string {
+	s = strings.ToValidUTF8(s, "\uFFFD")
+	s = strings.ReplaceAll(s, "\x00", "")
 	if len(s) > n {
-		return s[:n]
+		s = strings.ToValidUTF8(s[:n], "")
 	}
 	return s
 }
@@ -131,6 +135,7 @@ func (s *Server) handleAgentResults(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		res.Error = clip(res.Error, maxErrorLen)
+		res.RunID = clip(res.RunID, 64)
 		if len(res.Assertions) > maxAssertionResults {
 			res.Assertions = res.Assertions[:maxAssertionResults]
 		}
@@ -140,6 +145,8 @@ func (s *Server) handleAgentResults(w http.ResponseWriter, r *http.Request) {
 			ar.Actual = clip(ar.Actual, 500)
 			ar.Message = clip(ar.Message, 1000)
 			ar.Path = clip(ar.Path, 200)
+			ar.Source = clip(ar.Source, 32)
+			ar.Op = clip(ar.Op, 32)
 		}
 		valid = append(valid, res)
 	}

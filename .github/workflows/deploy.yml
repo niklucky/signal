@@ -29,6 +29,9 @@ jobs:
   deploy:
     runs-on: ubuntu-latest
     environment: production
+    # Only deploy workflow definitions from main (also enforce this with a
+    # deployment branch policy on the environment).
+    if: github.ref == 'refs/heads/main'
     permissions:
       contents: read
     steps:

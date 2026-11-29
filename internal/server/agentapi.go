@@ -137,6 +137,31 @@ func deref(v *float64) float64 {
 
 // sanitizeBrowser bounds what a browser result stores.
 func sanitizeBrowser(b *check.BrowserResult) {
+	// Screenshots must be small JPEGs (served back as image/jpeg).
+	if len(b.Screenshot) > check.MaxScreenshot || !bytes.HasPrefix(b.Screenshot, []byte{0xFF, 0xD8, 0xFF}) {
+		b.Screenshot = nil
+	}
+	if len(b.RequestLog) > check.MaxRequestLog {
+		b.RequestLog = b.RequestLog[:check.MaxRequestLog]
+	}
+	for i := range b.RequestLog {
+		e := &b.RequestLog[i]
+		e.URL, e.Method, e.Type, e.Error = clip(e.URL, 1000), clip(e.Method, 16), clip(e.Type, 32), clip(e.Error, 200)
+		if e.Status < 0 || e.Status > 999 {
+			e.Status = 0
+		}
+		const maxMS = 24 * 60 * 60 * 1000
+		if !(e.StartMS >= 0 && e.StartMS <= maxMS) {
+			e.StartMS = 0
+		}
+		if !(e.DurationMS >= 0 && e.DurationMS <= maxMS) {
+			e.DurationMS = 0
+		}
+		e.Bytes = max(e.Bytes, 0)
+	}
+	if len(b.RequestLog) == 0 {
+		b.RequestLog = nil
+	}
 	b.FinalURL = clip(b.FinalURL, 1000)
 	b.Title = clip(b.Title, 500)
 	b.JSErrors = sanitizeMessages(b.JSErrors)
@@ -232,14 +257,23 @@ func (s *Server) handleAgentChecks(w http.ResponseWriter, r *http.Request) {
 			}
 			seen++
 			spec := c.Spec()
-			if spec.HTTP != nil {
-				cfg, err := s.decryptHeaders(*spec.HTTP)
-				if err != nil {
-					slog.Error("skipping check with undecryptable secret", "check_id", c.ID, "err", err)
-					lastID = c.ID
-					return true
+			var err error
+			switch {
+			case spec.HTTP != nil:
+				cfg := *spec.HTTP
+				if cfg.Headers, err = s.decryptHeaders(cfg.Headers); err == nil {
+					spec.HTTP = &cfg
 				}
-				spec.HTTP = &cfg
+			case spec.Browser != nil:
+				cfg := *spec.Browser
+				if cfg.Headers, err = s.decryptHeaders(cfg.Headers); err == nil {
+					spec.Browser = &cfg
+				}
+			}
+			if err != nil {
+				slog.Error("skipping check with undecryptable secret", "check_id", c.ID, "err", err)
+				lastID = c.ID
+				return true
 			}
 			if paged {
 				b, _ := json.Marshal(spec)

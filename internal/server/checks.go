@@ -184,21 +184,23 @@ func regionOptions(available, selected []string) []regionOption {
 }
 
 func formFromCheck(c store.Check) checkForm {
+	var f checkForm
 	if c.Type == check.TypeBrowser && c.Browser != nil {
-		return checkForm{
+		f = checkForm{
 			ID: c.ID, Type: c.Type, Name: c.Name, URL: c.Browser.URL,
 			IntervalSeconds: c.IntervalSeconds, TimeoutMS: c.TimeoutMS, Enabled: c.Enabled,
 			Assertions: c.Browser.Assertions, Regions: c.Regions,
 			WaitUntil: c.Browser.WaitUntil, WaitForSelector: c.Browser.WaitForSelector,
 		}
+	} else {
+		f = checkForm{
+			ID: c.ID, Type: check.TypeHTTP, Name: c.Name, Method: c.Config.Method, URL: c.Config.URL,
+			IntervalSeconds: c.IntervalSeconds, TimeoutMS: c.TimeoutMS,
+			FollowRedirects: c.Config.FollowRedirects, Enabled: c.Enabled, Body: c.Config.Body,
+			Assertions: c.Config.Assertions, Regions: c.Regions,
+		}
 	}
-	f := checkForm{
-		ID: c.ID, Type: check.TypeHTTP, Name: c.Name, Method: c.Config.Method, URL: c.Config.URL,
-		IntervalSeconds: c.IntervalSeconds, TimeoutMS: c.TimeoutMS,
-		FollowRedirects: c.Config.FollowRedirects, Enabled: c.Enabled, Body: c.Config.Body,
-		Assertions: c.Config.Assertions, Regions: c.Regions,
-	}
-	for i, h := range c.Config.Headers {
+	for i, h := range c.Headers() {
 		row := headerRow{Name: h.Name, Secret: h.Secret, Ref: strconv.Itoa(i)}
 		if h.Secret {
 			row.HasStored = true // never send secret values back to the browser
@@ -261,10 +263,10 @@ func (s *Server) parseCheckForm(r *http.Request, existing *store.Check) (checkFo
 	usedRefs := map[int]bool{}
 	keep := func(ref, name string) (string, bool) {
 		idx, err := strconv.Atoi(ref)
-		if err != nil || existing == nil || idx < 0 || idx >= len(existing.Config.Headers) || usedRefs[idx] {
+		if err != nil || existing == nil || idx < 0 || idx >= len(existing.Headers()) || usedRefs[idx] {
 			return "", false
 		}
-		saved := existing.Config.Headers[idx]
+		saved := existing.Headers()[idx]
 		if !saved.Secret || !strings.EqualFold(saved.Name, name) {
 			return "", false
 		}
@@ -273,9 +275,6 @@ func (s *Server) parseCheckForm(r *http.Request, existing *store.Check) (checkFo
 	}
 
 	names, values, secrets, refs := pf["header_name"], pf["header_value"], pf["header_secret"], pf["header_ref"]
-	if f.Type == check.TypeBrowser {
-		names = nil // browser checks send no custom headers (yet)
-	}
 	var headers []check.Header
 	for i, name := range names {
 		name = strings.TrimSpace(name)
@@ -359,7 +358,7 @@ func (s *Server) parseCheckForm(r *http.Request, existing *store.Check) (checkFo
 	}
 	if f.Type == check.TypeBrowser {
 		c.Browser = &check.BrowserConfig{
-			URL: f.URL, WaitUntil: f.WaitUntil, WaitForSelector: f.WaitForSelector, Assertions: f.Assertions,
+			Headers: headers, URL: f.URL, WaitUntil: f.WaitUntil, WaitForSelector: f.WaitForSelector, Assertions: f.Assertions,
 		}
 	} else {
 		c.Config = check.HTTPConfig{
@@ -868,19 +867,21 @@ func regionRows(stats []store.RegionStats) []regionRow {
 	return out
 }
 
-// decryptHeaders returns a copy of cfg with secret header values decrypted.
-func (s *Server) decryptHeaders(cfg check.HTTPConfig) (check.HTTPConfig, error) {
-	out := cfg
-	out.Headers = make([]check.Header, len(cfg.Headers))
-	for i, h := range cfg.Headers {
+// decryptHeaders returns a copy of headers with secret values decrypted.
+func (s *Server) decryptHeaders(headers []check.Header) ([]check.Header, error) {
+	if headers == nil {
+		return nil, nil
+	}
+	out := make([]check.Header, len(headers))
+	for i, h := range headers {
 		if h.Secret && secret.IsEncrypted(h.Value) {
 			v, err := s.box.Decrypt(h.Value)
 			if err != nil {
-				return cfg, err
+				return nil, err
 			}
 			h.Value = v
 		}
-		out.Headers[i] = h
+		out[i] = h
 	}
 	return out, nil
 }

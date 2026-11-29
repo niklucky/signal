@@ -116,25 +116,25 @@ func (s *Spec) ValidateForSave(previous *Spec) error {
 	if previous != nil {
 		prev = *previous
 	}
-	var prevHeaders []Header
+	var headers, prevHeaders []Header
 	var assertions, prevAssertions []Assertion
 	if prev.HTTP != nil {
 		prevHeaders, prevAssertions = prev.HTTP.Headers, prev.HTTP.Assertions
 	} else if prev.Browser != nil {
-		prevAssertions = prev.Browser.Assertions
+		prevHeaders, prevAssertions = prev.Browser.Headers, prev.Browser.Assertions
 	}
 	if s.HTTP != nil {
-		assertions = s.HTTP.Assertions
-		for _, h := range s.HTTP.Headers {
-			if h.Secret || slices.Contains(prevHeaders, h) {
-				continue
-			}
-			if len(h.Value) > MaxHeaderValue {
-				p = append(p, fmt.Sprintf("value of header %s exceeds %d bytes", h.Name, MaxHeaderValue))
-			}
-		}
+		headers, assertions = s.HTTP.Headers, s.HTTP.Assertions
 	} else if s.Browser != nil {
-		assertions = s.Browser.Assertions
+		headers, assertions = s.Browser.Headers, s.Browser.Assertions
+	}
+	for _, h := range headers {
+		if h.Secret || slices.Contains(prevHeaders, h) {
+			continue
+		}
+		if len(h.Value) > MaxHeaderValue {
+			p = append(p, fmt.Sprintf("value of header %s exceeds %d bytes", h.Name, MaxHeaderValue))
+		}
 	}
 	for i, a := range assertions {
 		if slices.Contains(prevAssertions, a) {
@@ -167,7 +167,21 @@ func (c *HTTPConfig) problems() []string {
 	if len(c.Headers) > MaxHeaders {
 		p = append(p, fmt.Sprintf("at most %d headers are allowed", MaxHeaders))
 	}
-	for _, h := range c.Headers {
+	p = append(p, headerProblems(c.Headers)...)
+	if len(c.Assertions) > MaxAssertions {
+		p = append(p, fmt.Sprintf("at most %d assertions are allowed", MaxAssertions))
+	}
+	for i, a := range c.Assertions {
+		if err := validateAssertion(a); err != nil {
+			p = append(p, fmt.Sprintf("assertion %d: %v", i+1, err))
+		}
+	}
+	return p
+}
+
+func headerProblems(headers []Header) []string {
+	var p []string
+	for _, h := range headers {
 		if !httpguts.ValidHeaderFieldName(h.Name) {
 			p = append(p, fmt.Sprintf("invalid header name %q", h.Name))
 		}
@@ -176,14 +190,6 @@ func (c *HTTPConfig) problems() []string {
 		}
 		if strings.EqualFold(h.Name, "Host") || strings.EqualFold(h.Name, "Content-Length") {
 			p = append(p, fmt.Sprintf("header %q cannot be set", h.Name))
-		}
-	}
-	if len(c.Assertions) > MaxAssertions {
-		p = append(p, fmt.Sprintf("at most %d assertions are allowed", MaxAssertions))
-	}
-	for i, a := range c.Assertions {
-		if err := validateAssertion(a); err != nil {
-			p = append(p, fmt.Sprintf("assertion %d: %v", i+1, err))
 		}
 	}
 	return p

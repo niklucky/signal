@@ -22,6 +22,7 @@ import (
 
 	"github.com/chromedp/cdproto/browser"
 	"github.com/chromedp/cdproto/cdp"
+	"github.com/chromedp/cdproto/fetch"
 	"github.com/chromedp/cdproto/log"
 	"github.com/chromedp/cdproto/network"
 	"github.com/chromedp/cdproto/page"
@@ -197,6 +198,8 @@ type collector struct {
 	consoleCount  int
 	failed        []check.FailedRequest
 	failedCount   int
+
+	log requestLog // kept with failed runs
 }
 
 func newCollector(assertions []check.Assertion) *collector {
@@ -322,6 +325,7 @@ func (c *collector) handle(ev any) {
 		if e.Request == nil {
 			break
 		}
+		c.log.begin(e.RequestID, e.Request, e.Type)
 		doc := e.Type == network.ResourceTypeDocument
 		if doc && e.FrameID == c.mainFrame && e.LoaderID != "" {
 			// Main-frame documents are always recorded (navigations are
@@ -350,6 +354,7 @@ func (c *collector) handle(ev any) {
 		if e.Response == nil {
 			break
 		}
+		c.log.response(e.RequestID, e.Response.Status)
 		if d := c.docs[e.LoaderID]; d != nil && e.Type == network.ResourceTypeDocument && e.FrameID == c.mainFrame {
 			d.status, d.url = int(e.Response.Status), clipURL(e.Response.URL)
 		}
@@ -363,10 +368,16 @@ func (c *collector) handle(ev any) {
 	case *network.EventLoadingFinished:
 		c.lastActivity = time.Now()
 		c.transfer += int64(e.EncodedDataLength)
+		c.log.finish(e.RequestID, int64(e.EncodedDataLength), "")
 		c.done(e.RequestID)
 	case *network.EventLoadingFailed:
 		c.lastActivity = time.Now()
 		r, known := c.reqs[e.RequestID]
+		if e.Canceled {
+			c.log.finish(e.RequestID, 0, "canceled")
+		} else {
+			c.log.finish(e.RequestID, 0, e.ErrorText)
+		}
 		if l, ok := c.docLoader[e.RequestID]; ok && !e.Canceled {
 			if d := c.docs[l]; d != nil {
 				d.errText = clipText(e.ErrorText)
@@ -555,8 +566,8 @@ const stateScript = `async (selectors, maxText) => {
 // Status, timings and page state all describe the final main-frame
 // document: when the page navigates on its own (a client-side redirect),
 // the later document counts.
-func (r *Runner) Run(ctx context.Context, s *check.Spec) check.Result {
-	res := check.Result{CheckID: s.ID, StartedAt: time.Now().UTC()}
+func (r *Runner) Run(ctx context.Context, s *check.Spec) (res check.Result) {
+	res = check.Result{CheckID: s.ID, StartedAt: time.Now().UTC()}
 	cfg := s.Browser
 	if s.Type != check.TypeBrowser || cfg == nil {
 		res.Error = fmt.Sprintf("unsupported check type %q", s.Type)
@@ -602,10 +613,32 @@ func (r *Runner) Run(ctx context.Context, s *check.Spec) check.Result {
 		res.Error = "browser failed to start: " + err.Error()
 		return res
 	}
-	if err := newFrames(tab, col.handle).start(); err != nil {
+	handle := func(ev any) {
+		// Only the tab session enables Fetch (for the check's headers), so
+		// paused requests always belong to it.
+		if e, ok := ev.(*fetch.EventRequestPaused); ok {
+			go continueRequest(tab, e, cfg)
+			return
+		}
+		col.handle(ev)
+	}
+	if err := newFrames(tab, handle).start(); err != nil {
 		res.Error = "browser setup: " + err.Error()
 		return res
 	}
+	if len(cfg.Headers) > 0 {
+		if err := enableHeaders(tab); err != nil {
+			res.Error = "browser setup: " + err.Error()
+			return res
+		}
+	}
+	// A failed run keeps a screenshot and the request log (this runs
+	// before the deferred cancels above close the browser).
+	defer func() {
+		if !res.OK {
+			r.attachArtifacts(tab, col, &res)
+		}
+	}()
 
 	br := &check.BrowserResult{}
 	res.Browser = br
@@ -638,6 +671,9 @@ func (r *Runner) Run(ctx context.Context, s *check.Spec) check.Result {
 	defer cancelNav()
 	res.StartedAt = time.Now().UTC()
 	start := time.Now()
+	col.mu.Lock()
+	col.log.start = start
+	col.mu.Unlock()
 	resp, navErr := chromedp.RunResponse(navCtx, chromedp.Navigate(cfg.URL))
 	firstURL := cfg.URL
 	if resp != nil {

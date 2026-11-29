@@ -22,6 +22,10 @@ const (
 	// MaxPageMessages caps the JS errors, console errors and failed requests
 	// an agent reports per run (the counts stay exact).
 	MaxPageMessages = 20
+	// MaxScreenshot bounds a failure screenshot (JPEG).
+	MaxScreenshot = 300 << 10
+	// MaxRequestLog bounds the request log kept with a failed run.
+	MaxRequestLog = 300
 )
 
 // Wait conditions: when a page counts as loaded.
@@ -57,6 +61,9 @@ type BrowserConfig struct {
 	// as loaded.
 	WaitForSelector string      `json:"wait_for_selector,omitempty"`
 	Assertions      []Assertion `json:"assertions,omitempty"`
+	// Headers are sent only with requests to the page's own origin
+	// (scheme, host and port of URL), never to third parties.
+	Headers []Header `json:"headers,omitempty"`
 }
 
 // PageMessage is a JavaScript error or console error seen on the page.
@@ -72,6 +79,18 @@ type FailedRequest struct {
 	Type   string `json:"type,omitempty"` // Document, Script, XHR, Fetch, Image, ...
 	Status int    `json:"status,omitempty"`
 	Error  string `json:"error,omitempty"`
+}
+
+// RequestEntry is one request in the log kept with a failed run.
+type RequestEntry struct {
+	URL        string  `json:"url"`
+	Method     string  `json:"method,omitempty"`
+	Type       string  `json:"type,omitempty"`
+	Status     int     `json:"status,omitempty"`
+	StartMS    float64 `json:"start_ms"`              // since navigation start
+	DurationMS float64 `json:"duration_ms,omitempty"` // 0 if it never finished
+	Bytes      int64   `json:"bytes,omitempty"`
+	Error      string  `json:"error,omitempty"`
 }
 
 // BrowserResult holds what a browser check observed. Timings of the main
@@ -98,6 +117,11 @@ type BrowserResult struct {
 	ConsoleErrors      []PageMessage   `json:"console_errors,omitempty"`
 	FailedRequestCount int             `json:"failed_request_count"`
 	FailedRequests     []FailedRequest `json:"failed_requests,omitempty"`
+
+	// Kept only for failed runs: a JPEG of the viewport and the requests
+	// the page made.
+	Screenshot []byte         `json:"screenshot,omitempty"`
+	RequestLog []RequestEntry `json:"request_log,omitempty"`
 }
 
 // browserSourceOps lists which operators each browser source supports.
@@ -149,6 +173,10 @@ func (c *BrowserConfig) problems() []string {
 	if c.WaitUntil != "" && !slices.Contains(WaitConditions(), c.WaitUntil) {
 		p = append(p, fmt.Sprintf("unsupported wait condition %q", c.WaitUntil))
 	}
+	if len(c.Headers) > MaxHeaders {
+		p = append(p, fmt.Sprintf("at most %d headers are allowed", MaxHeaders))
+	}
+	p = append(p, headerProblems(c.Headers)...)
 	if len(c.WaitForSelector) > MaxSelector {
 		p = append(p, fmt.Sprintf("wait-for selector exceeds %d bytes", MaxSelector))
 	}

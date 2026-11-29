@@ -54,13 +54,15 @@
   <p class="muted small">Runs from every available agent. Give agents a region to choose where checks run from.</p>
   {{end}}
 
-  {{if ne $f.Type "browser"}}
   <h4>Headers</h4>
-  <p class="muted small">Mark credentials as <em>secret</em>: they are encrypted at rest and never shown again. Agents receive them to make the request.</p>
+  <p class="muted small">Mark credentials as <em>secret</em>: they are encrypted at rest and never shown again. Agents receive them to make the request.{{if eq $f.Type "browser"}}
+    The browser sends them only to the page's own origin (same scheme, host and port), never to third-party scripts, images or redirects elsewhere. Use them for basic auth, a session <code>Cookie</code> or a WAF bypass token.{{end}}</p>
   <div id="headers" class="rows">
     {{range $f.Headers}}{{template "header-row" .}}{{end}}
   </div>
   <button type="button" class="outline small-btn" data-add="headers">Add header</button>
+
+  {{if ne $f.Type "browser"}}
 
   <h4>Request body</h4>
   <textarea name="body" rows="3" class="mono" placeholder='{"ping": true}'>{{$f.Body}}</textarea>

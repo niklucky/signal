@@ -70,7 +70,12 @@ Releases (`v*` tags) publish `signal-agent-linux-{amd64,arm64}` and `signal-serv
 
 ### Browser checks
 
-Agents run browser checks only when started with `SIGNAL_BROWSER=auto` (or the path to a Chromium/Chrome binary) and the browser passes a self-test at startup. Only those agents get browser checks; the agents page shows which can. On Debian/Ubuntu: `apt install chromium`, then add `SIGNAL_BROWSER=auto` to `/etc/signal-agent/agent.env` and restart the agent. The installer's hardened systemd unit and the agent Docker image do not support Chromium yet (planned for M3b); until then run the agent binary as a regular user on a host with Chromium installed.
+Agents run browser checks only when started with `SIGNAL_BROWSER=auto` (or the path to a Chromium/Chrome binary) and the browser passes a self-test at startup. Only those agents get browser checks; the agents page shows which can.
+
+- **Installer:** add `--browser`. On Debian it installs Chromium; elsewhere it uses an existing Chromium or Google Chrome (not the Ubuntu snap). The systemd unit stays hardened except for what Chromium needs: JIT (`MemoryDenyWriteExecute=no`), the user/PID/network namespaces of its sandbox, and a syscall deny-list instead of an allow-list. `--upgrade --no-browser` turns it off again.
+- **Docker:** `ghcr.io/niklucky/signal-agent-browser` bundles Chromium; see [deploy/README.md](deploy/README.md#browser-agents-in-docker) for the seccomp profile it needs.
+
+Custom headers of a browser check (secret ones encrypted, as for API checks) are sent only to the page's own origin, never to third-party resources or redirects to other origins. When a browser check fails, the agent keeps a screenshot and the list of requests the page made; the check page links to them for the newest 20 failures.
 
 Each run starts a fresh browser with a throwaway profile (no shared cookies or cache between runs) and runs at most `SIGNAL_BROWSER_CONCURRENCY` pages at once. Chromium sends all traffic through a proxy inside the agent that applies the same private-address guard as HTTP checks, so pages cannot reach the agent's network through subresources, redirects, XHR, WebSockets or WebRTC. The guard also refuses the agent host's own addresses. On shared agents, add host-level egress filtering as a second layer. Keep Chromium's sandbox on: run the agent as a regular user. `SIGNAL_BROWSER_NO_SANDBOX=true` is for containers that cannot provide it, and is risky on shared agents.
 

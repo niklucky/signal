@@ -429,16 +429,35 @@ type resultQueue struct {
 
 func (q *resultQueue) len() int { return len(q.items) }
 
-// push appends a result and evicts the oldest ones over budget, returning
-// how many were dropped.
-func (q *resultQueue) push(r check.Result) int {
+func encodedSize(r check.Result) int {
 	size := 1
 	if b, err := json.Marshal(r); err == nil {
 		size += len(b)
 	}
+	return size
+}
+
+// push appends a result and keeps the queue within budget, returning how
+// many results were dropped. Over the byte budget, failure artifacts
+// (screenshots, request logs) of the oldest results go first, so an outage
+// loses pictures before it loses results.
+func (q *resultQueue) push(r check.Result) int {
+	size := encodedSize(r)
 	q.items = append(q.items, r)
 	q.sizes = append(q.sizes, size)
 	q.bytes += size
+	for i := 0; i < len(q.items)-1 && q.bytes > maxBufferedBytes; i++ {
+		b := q.items[i].Browser
+		if b == nil || (b.Screenshot == nil && b.RequestLog == nil) {
+			continue
+		}
+		stripped := *b
+		stripped.Screenshot, stripped.RequestLog = nil, nil
+		q.items[i].Browser = &stripped
+		n := encodedSize(q.items[i])
+		q.bytes += n - q.sizes[i]
+		q.sizes[i] = n
+	}
 	dropped := 0
 	for len(q.items) > 1 && (len(q.items) > maxBuffered || q.bytes > maxBufferedBytes) {
 		q.pop(1)

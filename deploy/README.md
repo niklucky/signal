@@ -63,3 +63,18 @@ docker run -d --restart unless-stopped --name signal-agent \
   -e SIGNAL_AGENT_TOKEN=sig_agent_... \
   ghcr.io/niklucky/signal-agent:edge
 ```
+
+### Browser agents in Docker
+
+`ghcr.io/niklucky/signal-agent-browser` bundles Chromium and enables browser checks. Chromium's sandbox needs user namespaces, which Docker's default seccomp profile blocks, so run it with the profile in this directory:
+
+```sh
+curl -fsSLO https://raw.githubusercontent.com/niklucky/signal/main/deploy/chromium-seccomp.json
+docker run -d --restart unless-stopped --name signal-agent-browser \
+  --security-opt seccomp="$PWD/chromium-seccomp.json" --memory 2g \
+  -e SIGNAL_SERVER_URL=https://signal.example.com \
+  -e SIGNAL_AGENT_TOKEN=sig_agent_... \
+  ghcr.io/niklucky/signal-agent-browser:edge
+```
+
+`chromium-seccomp.json` is Docker's default profile ([moby/profiles](https://github.com/moby/profiles/blob/9ee3204f0d0cfa19ca2c6a7b0fcf5a2b353954ae/seccomp/default.json), Apache-2.0) plus one rule that allows `clone`, `unshare` and `setns`, so Chromium can create the namespaces of its sandbox. The agent logs `browser checks enabled` once the browser passes its self-test; otherwise it explains why and runs HTTP checks only. `SIGNAL_BROWSER_NO_SANDBOX=true` also works without the profile, but only use it on private agents: with the sandbox off, a compromised renderer runs with the agent's privileges.

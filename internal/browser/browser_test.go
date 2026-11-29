@@ -470,3 +470,100 @@ func TestRunFollowsCrossSiteFrames(t *testing.T) {
 		t.Errorf("network idle did not wait for the cross-site frame: %.0f ms", res.Timings.TotalMS)
 	}
 }
+
+func TestRunSendsHeadersOnlyToOwnOrigin(t *testing.T) {
+	r := testRunner(t, true)
+	var thirdPartySaw atomic.Value
+	thirdPartySaw.Store("")
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if v := r.Header.Get("X-Token"); v != "" {
+			thirdPartySaw.Store(r.URL.Path + "=" + v)
+		}
+		w.Header().Set("Content-Type", "application/javascript")
+		fmt.Fprint(w, "window.loaded = (window.loaded || 0) + 1;")
+	}))
+	defer other.Close()
+	var ownSaw atomic.Int32
+	own := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Token") == "s3cret" && r.Header.Get("Accept-Language") == "de" {
+			ownSaw.Add(1)
+		}
+		switch r.URL.Path {
+		case "/redirect.js":
+			http.Redirect(w, r, other.URL+"/after-redirect.js", http.StatusFound)
+		case "/app.js":
+			w.Header().Set("Content-Type", "application/javascript")
+			fmt.Fprint(w, "1;")
+		default:
+			w.Header().Set("Content-Type", "text/html")
+			fmt.Fprint(w, `<!doctype html><title>t</title><p>hi</p>
+<script src="/app.js"></script><script src="/redirect.js"></script><script src="`+other.URL+`/third.js"></script>`)
+		}
+	}))
+	defer own.Close()
+	s := browserSpec(own.URL + "/")
+	s.Browser.Headers = []check.Header{{Name: "X-Token", Value: "s3cret", Secret: true}, {Name: "Accept-Language", Value: "de"}}
+	s.Browser.WaitUntil = check.WaitNetworkIdle
+	res := r.Run(context.Background(), s)
+	if !res.OK {
+		t.Fatalf("run failed: %q", res.Error)
+	}
+	if ownSaw.Load() < 3 { // document, /app.js, /redirect.js
+		t.Errorf("own origin got the headers %d times, want 3", ownSaw.Load())
+	}
+	if v := thirdPartySaw.Load().(string); v != "" {
+		t.Fatalf("header leaked to another origin: %s", v)
+	}
+}
+
+func TestRunKeepsArtifactsOfFailedRuns(t *testing.T) {
+	r := testRunner(t, true)
+	srv := serve(t, map[string]string{
+		"/": `<!doctype html><html><body style="background:#fff"><h1>Store</h1><img src="/missing.png"></body></html>`,
+	})
+	res := r.Run(context.Background(), browserSpec(srv.URL+"/", check.Assertion{Source: check.SourceSelector, Path: "#buy", Op: check.OpExists}))
+	if res.OK {
+		t.Fatal("expected failure")
+	}
+	b := res.Browser
+	if len(b.Screenshot) < 100 || b.Screenshot[0] != 0xFF || b.Screenshot[1] != 0xD8 || len(b.Screenshot) > check.MaxScreenshot {
+		t.Fatalf("screenshot: %d bytes", len(b.Screenshot))
+	}
+	if len(b.RequestLog) < 2 || b.RequestLog[0].Status != 200 || b.RequestLog[0].Type != "Document" {
+		t.Fatalf("request log: %+v", b.RequestLog)
+	}
+	var missing *check.RequestEntry
+	for i := range b.RequestLog {
+		if strings.HasSuffix(b.RequestLog[i].URL, "/missing.png") {
+			missing = &b.RequestLog[i]
+		}
+	}
+	if missing == nil || missing.Status != 404 || missing.DurationMS <= 0 {
+		t.Fatalf("missing.png entry: %+v", missing)
+	}
+
+	// Passing runs carry no artifacts.
+	res = r.Run(context.Background(), browserSpec(srv.URL+"/", check.Assertion{Source: check.SourceText, Op: check.OpContains, Value: "Store"}))
+	if !res.OK || res.Browser.Screenshot != nil || res.Browser.RequestLog != nil {
+		t.Fatalf("passing run: ok=%v screenshot=%d log=%d", res.OK, len(res.Browser.Screenshot), len(res.Browser.RequestLog))
+	}
+
+	// A timed-out page still gets a screenshot.
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/slow.js" {
+			select {
+			case <-r.Context().Done():
+			case <-time.After(10 * time.Second):
+			}
+			return
+		}
+		fmt.Fprint(w, `<!doctype html><h1>Half loaded</h1><script src="/slow.js"></script>`)
+	}))
+	defer slow.Close()
+	s := browserSpec(slow.URL + "/")
+	s.TimeoutMS = 1500
+	res = r.Run(context.Background(), s)
+	if res.OK || !strings.HasPrefix(res.Error, "timeout") || len(res.Browser.Screenshot) == 0 {
+		t.Fatalf("timeout: %q, screenshot %d bytes", res.Error, len(res.Browser.Screenshot))
+	}
+}

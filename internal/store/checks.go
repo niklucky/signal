@@ -71,6 +71,14 @@ func (c Check) Spec() check.Spec {
 	return s
 }
 
+// Headers are the check's custom headers (secret values encrypted).
+func (c Check) Headers() []check.Header {
+	if c.Browser != nil {
+		return c.Browser.Headers
+	}
+	return c.Config.Headers
+}
+
 // URL is the URL the check targets.
 func (c Check) URL() string {
 	if c.Browser != nil {

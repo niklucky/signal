@@ -1,0 +1,42 @@
+{{define "content"}}
+{{$c := .Data.Check}}{{$a := .Data.Artifacts}}
+<div class="page-head">
+  <div>
+    <h2>Failed run of {{$c.Name}}</h2>
+    <p class="muted mono small">PAGE {{$c.URL}}</p>
+  </div>
+  <a href="/checks/{{$c.ID}}" class="secondary">Back to the check</a>
+</div>
+
+{{if $a.Screenshot}}
+<article>
+  <header><strong>Screenshot</strong> <span class="muted small">· the viewport when the run ended</span></header>
+  <a href="/checks/{{$c.ID}}/results/{{$a.ResultID}}/screenshot.jpg" target="_blank" rel="noopener">
+    <img class="screenshot" src="/checks/{{$c.ID}}/results/{{$a.ResultID}}/screenshot.jpg" alt="Screenshot of the page when the run failed">
+  </a>
+</article>
+{{end}}
+
+<article>
+  <header><strong>Requests</strong> <span class="muted small">· {{len .Data.Rows}} in the order they started</span></header>
+  {{if .Data.Rows}}
+  <div class="overflow-auto">
+  <table class="requests">
+    <thead><tr><th>Status</th><th>Type</th><th>URL</th><th>Size</th><th>Time</th><th class="wf-col">Timeline</th></tr></thead>
+    <tbody>
+    {{range .Data.Rows}}
+    <tr{{if .Failed}} class="failed"{{end}}>
+      <td class="small">{{if .Status}}{{.Status}}{{else if .Error}}<span class="error">{{.Error}}</span>{{else}}–{{end}}</td>
+      <td class="small muted">{{.Type}}</td>
+      <td class="small mono url" title="{{.URL}}">{{.Method}} {{.URL}}</td>
+      <td class="small">{{if .Bytes}}{{bytes .Bytes}}{{else}}–{{end}}</td>
+      <td class="small">{{if .DurationMS}}{{ms .DurationMS}}{{else}}pending{{end}}</td>
+      <td class="wf-col"><div class="wf"><span style="margin-left: {{printf "%.2f" .LeftPct}}%; width: {{printf "%.2f" .WidthPct}}%"></span></div></td>
+    </tr>
+    {{end}}
+    </tbody>
+  </table>
+  </div>
+  {{else}}<p class="muted">No requests were recorded.</p>{{end}}
+</article>
+{{end}}

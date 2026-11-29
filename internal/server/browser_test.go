@@ -33,7 +33,7 @@ func TestBrowserChecks(t *testing.T) {
 		"interval_seconds": {"30"}, "timeout_ms": {"20000"}, "enabled": {"1"},
 		"wait_until": {"networkidle"}, "wait_for_selector": {"#app"},
 		// Fields of HTTP checks are ignored.
-		"method": {"POST"}, "header_name": {"X-Key"}, "header_value": {"v"}, "header_secret": {"0"},
+		"method": {"POST"}, "body": {"ignored"},
 		"assert_source": {"page", "selector", "failed_requests"}, "assert_path": {"ignored", ".price", "^https://shop"},
 		"assert_op": {"not_blank", "contains", "eq"}, "assert_value": {"ignored", "EUR", "0"},
 	}

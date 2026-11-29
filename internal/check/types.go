@@ -70,11 +70,12 @@ type HTTPConfig struct {
 
 // Spec is a check as delivered to an agent.
 type Spec struct {
-	ID              int64       `json:"id"`
-	Type            string      `json:"type"`
-	IntervalSeconds int         `json:"interval_seconds"`
-	TimeoutMS       int         `json:"timeout_ms"`
-	HTTP            *HTTPConfig `json:"http,omitempty"`
+	ID              int64          `json:"id"`
+	Type            string         `json:"type"`
+	IntervalSeconds int            `json:"interval_seconds"`
+	TimeoutMS       int            `json:"timeout_ms"`
+	HTTP            *HTTPConfig    `json:"http,omitempty"`
+	Browser         *BrowserConfig `json:"browser,omitempty"`
 }
 
 // Timings are phase durations of a request in milliseconds. Phases that did
@@ -109,4 +110,5 @@ type Result struct {
 	BodySize     int64             `json:"body_size"`
 	TLSExpiresAt *time.Time        `json:"tls_expires_at,omitempty"`
 	Assertions   []AssertionResult `json:"assertions,omitempty"`
+	Browser      *BrowserResult    `json:"browser,omitempty"`
 }

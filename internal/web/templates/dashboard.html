@@ -1,7 +1,10 @@
 {{define "content"}}
 <div class="page-head">
   <h2>Checks</h2>
-  <a href="/checks/new" role="button">New check</a>
+  <div class="actions">
+    <a href="/checks/new" role="button">New API check</a>
+    <a href="/checks/new?type=browser" role="button" class="outline">New browser check</a>
+  </div>
 </div>
 {{if not .Data.HasAgents}}
 <p class="notice">No agents yet. <a href="/agents">Add an agent</a> to start running checks.</p>
@@ -25,7 +28,7 @@
   <td><span class="badge {{.Status}}">{{.Status}}</span></td>
   <td>
     <a href="/checks/{{.ID}}"><strong>{{.Name}}</strong></a><br>
-    <span class="muted small mono">{{.Method}} {{.URL}}</span>
+    <span class="muted small mono">{{if eq .Type "browser"}}PAGE{{else}}{{.Method}}{{end}} {{.URL}}</span>
     {{if and .LastError (ne .Status "up")}}<br><span class="error small">{{.LastError}}</span>{{end}}
   </td>
   <td>{{pct .Uptime24h}}</td>

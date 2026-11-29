@@ -36,14 +36,21 @@ func (s *Store) InsertResults(ctx context.Context, a Agent, results []check.Resu
 		if r.RunID != "" {
 			runID = &r.RunID
 		}
+		var browser []byte
+		if r.Browser != nil {
+			var err error
+			if browser, err = json.Marshal(r.Browser); err != nil {
+				return 0, err
+			}
+		}
 		// One statement per result: the dirty mark is written only for a row
 		// that was actually stored, and upserting it locks an existing mark
 		// until this transaction commits, so the rollup worker (SKIP LOCKED)
 		// cannot consume it before the new row is visible.
 		batch.Queue(`WITH ins AS (
 			INSERT INTO results
-				(check_id, agent_id, started_at, ok, status_code, error, total_ms, dns_ms, connect_ms, tls_ms, ttfb_ms, body_size, tls_expires_at, assertions, run_id)
-			SELECT c.id, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15
+				(check_id, agent_id, started_at, ok, status_code, error, total_ms, dns_ms, connect_ms, tls_ms, ttfb_ms, body_size, tls_expires_at, assertions, run_id, browser)
+			SELECT c.id, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $19
 			FROM checks c WHERE c.id = $1 AND ($16::bigint IS NULL OR c.org_id = $16)
 			  AND (cardinality(c.regions) = 0 OR $17::text = ANY (c.regions))
 			  AND $3 >= `+prunedBeforeSQL+` -- hours already pruned keep their archived rollups
@@ -58,7 +65,7 @@ func (s *Store) InsertResults(ctx context.Context, a Agent, results []check.Resu
 		SELECT count(*) FROM ins`,
 			r.CheckID, a.ID, r.StartedAt, r.OK, r.StatusCode, r.Error,
 			r.Timings.TotalMS, r.Timings.DNSMS, r.Timings.ConnectMS, r.Timings.TLSMS, r.Timings.TTFBMS,
-			r.BodySize, r.TLSExpiresAt, assertions, runID, a.OrgID, a.Region, lateBefore)
+			r.BodySize, r.TLSExpiresAt, assertions, runID, a.OrgID, a.Region, lateBefore, browser)
 	}
 	stored := 0
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
@@ -93,13 +100,14 @@ type StoredResult struct {
 	BodySize     int64
 	TLSExpiresAt *time.Time
 	Assertions   []check.AssertionResult
+	Browser      *check.BrowserResult
 }
 
 // RecentResults returns the newest results for a check, newest first.
 func (s *Store) RecentResults(ctx context.Context, orgID, checkID int64, limit int) ([]StoredResult, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT r.id, r.agent_id, a.name, a.region, r.started_at, r.ok, r.status_code, r.error,
-		       r.total_ms, r.dns_ms, r.connect_ms, r.tls_ms, r.ttfb_ms, r.body_size, r.tls_expires_at, r.assertions
+		       r.total_ms, r.dns_ms, r.connect_ms, r.tls_ms, r.ttfb_ms, r.body_size, r.tls_expires_at, r.assertions, r.browser
 		FROM results r
 		JOIN checks c ON c.id = r.check_id
 		JOIN agents a ON a.id = r.agent_id
@@ -114,10 +122,16 @@ func (s *Store) RecentResults(ctx context.Context, orgID, checkID int64, limit i
 	for rows.Next() {
 		var r StoredResult
 		var t [5]float32
-		var assertions []byte
+		var assertions, browser []byte
 		if err := rows.Scan(&r.ID, &r.AgentID, &r.AgentName, &r.AgentRegion, &r.StartedAt, &r.OK, &r.StatusCode, &r.Error,
-			&t[0], &t[1], &t[2], &t[3], &t[4], &r.BodySize, &r.TLSExpiresAt, &assertions); err != nil {
+			&t[0], &t[1], &t[2], &t[3], &t[4], &r.BodySize, &r.TLSExpiresAt, &assertions, &browser); err != nil {
 			return nil, err
+		}
+		if len(browser) > 0 {
+			r.Browser = &check.BrowserResult{}
+			if err := json.Unmarshal(browser, r.Browser); err != nil {
+				return nil, err
+			}
 		}
 		r.Timings = check.Timings{TotalMS: float64(t[0]), DNSMS: float64(t[1]), ConnectMS: float64(t[2]), TLSMS: float64(t[3]), TTFBMS: float64(t[4])}
 		if len(assertions) > 0 {

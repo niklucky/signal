@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"time"
 
@@ -21,7 +22,10 @@ type Check struct {
 	Enabled         bool
 	IntervalSeconds int
 	TimeoutMS       int
-	Config          check.HTTPConfig
+	// Config is the HTTP configuration (Type http); Browser the browser
+	// configuration (Type browser). The other one is unused.
+	Config  check.HTTPConfig
+	Browser *check.BrowserConfig
 	// Regions the check runs from; empty means all agents.
 	Regions   []string
 	CreatedAt time.Time
@@ -36,12 +40,48 @@ func scanCheck(row interface{ Scan(...any) error }) (Check, error) {
 	if err := row.Scan(&c.ID, &c.OrgID, &c.Name, &c.Type, &c.Enabled, &c.IntervalSeconds, &c.TimeoutMS, &cfg, &c.Regions, &c.CreatedAt, &c.UpdatedAt); err != nil {
 		return c, err
 	}
+	if c.Type == check.TypeBrowser {
+		c.Browser = &check.BrowserConfig{}
+		return c, json.Unmarshal(cfg, c.Browser)
+	}
 	return c, json.Unmarshal(cfg, &c.Config)
+}
+
+// configJSON encodes the configuration of the check's type.
+func (c Check) configJSON() ([]byte, error) {
+	if c.Type == check.TypeBrowser {
+		if c.Browser == nil {
+			return nil, errors.New("browser check without browser configuration")
+		}
+		return json.Marshal(c.Browser)
+	}
+	return json.Marshal(c.Config)
+}
+
+// Spec returns the agent spec of the check, with its configuration as
+// stored (secret header values still encrypted).
+func (c Check) Spec() check.Spec {
+	s := check.Spec{ID: c.ID, Type: c.Type, IntervalSeconds: c.IntervalSeconds, TimeoutMS: c.TimeoutMS}
+	if c.Type == check.TypeBrowser {
+		s.Browser = c.Browser
+	} else {
+		cfg := c.Config
+		s.HTTP = &cfg
+	}
+	return s
+}
+
+// URL is the URL the check targets.
+func (c Check) URL() string {
+	if c.Browser != nil {
+		return c.Browser.URL
+	}
+	return c.Config.URL
 }
 
 // CreateCheck inserts a check and returns it with ID set.
 func (s *Store) CreateCheck(ctx context.Context, c Check) (Check, error) {
-	cfg, err := json.Marshal(c.Config)
+	cfg, err := c.configJSON()
 	if err != nil {
 		return c, err
 	}
@@ -51,16 +91,16 @@ func (s *Store) CreateCheck(ctx context.Context, c Check) (Check, error) {
 		c.OrgID, c.Name, c.Type, c.Enabled, c.IntervalSeconds, c.TimeoutMS, cfg, nonNil(c.Regions)))
 }
 
-// UpdateCheck saves a check owned by c.OrgID.
+// UpdateCheck saves a check owned by c.OrgID. A check's type never changes.
 func (s *Store) UpdateCheck(ctx context.Context, c Check) error {
-	cfg, err := json.Marshal(c.Config)
+	cfg, err := c.configJSON()
 	if err != nil {
 		return err
 	}
 	tag, err := s.pool.Exec(ctx, `
 		UPDATE checks SET name = $3, enabled = $4, interval_seconds = $5, timeout_ms = $6, config = $7, regions = $8, updated_at = now()
-		WHERE id = $1 AND org_id = $2`,
-		c.ID, c.OrgID, c.Name, c.Enabled, c.IntervalSeconds, c.TimeoutMS, cfg, nonNil(c.Regions))
+		WHERE id = $1 AND org_id = $2 AND type = $9`,
+		c.ID, c.OrgID, c.Name, c.Enabled, c.IntervalSeconds, c.TimeoutMS, cfg, nonNil(c.Regions), c.Type)
 	if err == nil && tag.RowsAffected() == 0 {
 		return ErrNotFound
 	}
@@ -94,9 +134,11 @@ func (s *Store) DeleteCheck(ctx context.Context, orgID, id int64) error {
 
 // assignedFilter selects the enabled checks an agent runs: its org's checks
 // (every org's for a shared agent) whose region list is empty or contains
-// the agent's region. $1 is the agent's org (NULL if shared), $2 its region.
+// the agent's region, and only check types the agent can run. $1 is the
+// agent's org (NULL if shared), $2 its region, $3 its capabilities.
 const assignedFilter = `c.enabled AND ($1::bigint IS NULL OR c.org_id = $1)
-	AND (cardinality(c.regions) = 0 OR $2::text = ANY (c.regions))`
+	AND (cardinality(c.regions) = 0 OR $2::text = ANY (c.regions))
+	AND (c.type <> 'browser' OR 'browser' = ANY ($3::text[]))`
 
 // AssignmentPage reads one page of an agent's assignment consistently.
 //
@@ -113,7 +155,7 @@ func (s *Store) AssignmentPage(ctx context.Context, a Agent, afterID int64, limi
 		var snapshot string
 		err := tx.QueryRow(ctx, `
 			SELECT coalesce(md5(string_agg(c.id::text || ':' || c.revision::text, ',' ORDER BY c.id)), '')
-			FROM checks c WHERE `+assignedFilter, a.OrgID, a.Region).Scan(&snapshot)
+			FROM checks c WHERE `+assignedFilter, a.OrgID, a.Region, nonNil(a.Capabilities)).Scan(&snapshot)
 		if err != nil {
 			return err
 		}
@@ -152,7 +194,7 @@ func (s *Store) AssignmentPage(ctx context.Context, a Agent, afterID int64, limi
 
 func assignedBatch(ctx context.Context, tx pgx.Tx, a Agent, afterID int64, n int) ([]Check, error) {
 	rows, err := tx.Query(ctx, `SELECT `+prefixed("c", checkCols)+` FROM checks c WHERE `+assignedFilter+`
-		AND c.id > $3 ORDER BY c.id LIMIT $4`, a.OrgID, a.Region, afterID, n)
+		AND c.id > $4 ORDER BY c.id LIMIT $5`, a.OrgID, a.Region, nonNil(a.Capabilities), afterID, n)
 	if err != nil {
 		return nil, err
 	}
@@ -188,6 +230,7 @@ func nonNil(s []string) []string {
 type CheckSummary struct {
 	ID              int64
 	Name            string
+	Type            string
 	URL             string
 	Method          string
 	Enabled         bool
@@ -207,7 +250,7 @@ type CheckSummary struct {
 // Status considers each agent's latest result within 3 intervals.
 func (s *Store) ListCheckSummaries(ctx context.Context, orgID int64) ([]CheckSummary, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT c.id, c.name, c.config->>'url', c.config->>'method', c.enabled, c.interval_seconds,
+		SELECT c.id, c.name, c.type, coalesce(c.config->>'url', ''), coalesce(c.config->>'method', ''), c.enabled, c.interval_seconds,
 		       latest.agents_up, latest.agents_total, latest.last_at, coalesce(latest.last_error, ''),
 		       stats.uptime, stats.p95, stats.n
 		FROM checks c
@@ -239,7 +282,7 @@ func (s *Store) ListCheckSummaries(ctx context.Context, orgID int64) ([]CheckSum
 	for rows.Next() {
 		var cs CheckSummary
 		var up, total int64
-		if err := rows.Scan(&cs.ID, &cs.Name, &cs.URL, &cs.Method, &cs.Enabled, &cs.IntervalSeconds,
+		if err := rows.Scan(&cs.ID, &cs.Name, &cs.Type, &cs.URL, &cs.Method, &cs.Enabled, &cs.IntervalSeconds,
 			&up, &total, &cs.LastAt, &cs.LastError, &cs.Uptime24h, &cs.P95ms24h, &cs.Checks24h); err != nil {
 			return nil, err
 		}

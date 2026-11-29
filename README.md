@@ -3,11 +3,12 @@
 Small, self-hostable uptime and API monitoring with distributed agents.
 
 - **API checks**: custom method, headers (secret ones encrypted at rest), body, timeouts and assertions on status code, response time, headers, body, [gjson](https://github.com/tidwall/gjson/blob/master/SYNTAX.md) JSON paths and JSON Schema.
+- **Browser checks**: load a page in headless Chromium and catch pages that respond but are broken: JS errors, console errors, failed XHR/fetch and subresources, blank pages, missing elements (CSS selectors), and slow Web Vitals (LCP, FCP, CLS).
 - **Agents in any region**: a single static binary that only makes outbound HTTPS requests. Each run records DNS, connect, TLS, TTFB and total time.
 - **Multi-account**: every check belongs to an org. Shared agents run checks for everyone. Private agents run only their owner's checks.
 - **Small footprint**: Go and Postgres. A server-rendered UI with htmx and uPlot, embedded in the binary.
 
-> Status: early (milestone 1). Browser checks, alerting and agent enrollment are next. See [Roadmap](#roadmap).
+> Status: early (milestone 3). Alerting is next. See [Roadmap](#roadmap).
 
 ## Architecture
 
@@ -67,6 +68,12 @@ Enrollment tokens can be single-use or multi-use, they expire after 1 hour to 7 
 
 Releases (`v*` tags) publish `signal-agent-linux-{amd64,arm64}` and `signal-server-linux-{amd64,arm64}` with `checksums.txt` and build-provenance attestations. Verify a binary with `gh attestation verify signal-agent-linux-amd64 --repo niklucky/signal`.
 
+### Browser checks
+
+Agents run browser checks only when started with `SIGNAL_BROWSER=auto` (or the path to a Chromium/Chrome binary) and the browser passes a self-test at startup. Only those agents get browser checks; the agents page shows which can. On Debian/Ubuntu: `apt install chromium`, then add `SIGNAL_BROWSER=auto` to `/etc/signal-agent/agent.env` and restart the agent. The installer's hardened systemd unit and the agent Docker image do not support Chromium yet (planned for M3b); until then run the agent binary as a regular user on a host with Chromium installed.
+
+Each run starts a fresh browser with a throwaway profile (no shared cookies or cache between runs) and runs at most `SIGNAL_BROWSER_CONCURRENCY` pages at once. Chromium sends all traffic through a proxy inside the agent that applies the same private-address guard as HTTP checks, so pages cannot reach the agent's network through subresources, redirects, XHR, WebSockets or WebRTC. Keep Chromium's sandbox on: run the agent as a regular user. `SIGNAL_BROWSER_NO_SANDBOX=true` is for containers that cannot provide it, and is risky on shared agents.
+
 By default agents **refuse to connect to private, loopback and link-local addresses** (including cloud metadata at 169.254.169.254). That protects hosts running shared agents from SSRF. To monitor internal services, start a *private* agent with `SIGNAL_ALLOW_PRIVATE_TARGETS=true`.
 
 ## Configuration
@@ -93,6 +100,9 @@ Agent:
 | `SIGNAL_AGENT_TOKEN` | – | required |
 | `SIGNAL_ALLOW_PRIVATE_TARGETS` | `false` | keep `false` on shared agents |
 | `SIGNAL_CONCURRENCY` | `32` | max concurrent checks |
+| `SIGNAL_BROWSER` | off | `auto` or a Chromium/Chrome path enables browser checks |
+| `SIGNAL_BROWSER_CONCURRENCY` | `2` | max concurrent browser checks |
+| `SIGNAL_BROWSER_NO_SANDBOX` | `false` | disable Chromium's sandbox (containers only) |
 
 ## Development
 

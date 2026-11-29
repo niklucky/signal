@@ -39,9 +39,14 @@ jobs:
         run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
       - name: vet
         run: go vet ./...
+      - name: allow Chromium's sandbox
+        # Ubuntu restricts unprivileged user namespaces, which the Chromium
+        # sandbox needs. Browser tests run with the sandbox on, as agents do.
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
       - name: test
         env:
           SIGNAL_TEST_DATABASE_URL: postgres://signal:signal@localhost:5432/signal_test?sslmode=disable
+          SIGNAL_TEST_BROWSER: "1" # browser tests fail instead of skipping (runners ship Chrome)
         run: go test -race -p 1 ./...
       - name: build
         run: make build

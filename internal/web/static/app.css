@@ -71,3 +71,8 @@ footer { margin-top: 2rem; }
 .ph.tls { background: #d68a1f; }
 .ph.server { background: #3c71f7; }
 .ph.xfer { background: #1f9d55; }
+
+.vitals { display: grid; grid-template-columns: repeat(auto-fill, minmax(8.5rem, 1fr)); gap: .75rem; margin-bottom: .75rem; }
+.vitals > div { display: flex; flex-direction: column; }
+.messages { margin: .25rem 0 .5rem; padding-left: 1rem; overflow-wrap: anywhere; }
+.messages li { list-style: disc; }

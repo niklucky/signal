@@ -31,6 +31,7 @@ type proxy struct {
 	// slots bounds proxied requests and tunnels in flight, taken before
 	// any DNS lookup or dial; ctx ends when the run's proxy closes.
 	slots  chan struct{}
+	dials  chan struct{} // lookups and dials in progress (the HTTP transport dials detached from requests)
 	ctx    context.Context
 	cancel context.CancelFunc
 
@@ -43,7 +44,7 @@ type proxy struct {
 	closed  bool
 	conns   map[net.Conn]struct{} // hijacked client and target connections
 	blocked map[string]bool       // hostnames refused by the guard
-	dials   map[string]dialTiming // first dial per host:port
+	timings map[string]dialTiming // first dial per host:port
 }
 
 type dialTiming struct {
@@ -57,9 +58,16 @@ var errBlocked = check.ErrPrivateTarget
 // (a variable so tests can lower it).
 var maxInflight = 128
 
+// maxDials bounds lookups and dials in progress per run.
+const maxDials = 32
+
 // publicAddr is the guard applied without AllowPrivate (a variable so tests
 // can allow one loopback address and block another).
 var publicAddr = check.AllowedTarget
+
+// guardedDial connects and refuses locally delivered connections (a
+// variable for the same reason: test targets are all on loopback).
+var guardedDial = check.GuardedDial
 
 func newProxy(allowPrivate bool, timeout time.Duration) (*proxy, error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -72,10 +80,11 @@ func newProxy(allowPrivate bool, timeout time.Duration) (*proxy, error) {
 			return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 		},
 		slots:   make(chan struct{}, maxInflight),
+		dials:   make(chan struct{}, maxDials),
 		ln:      ln,
 		conns:   map[net.Conn]struct{}{},
 		blocked: map[string]bool{},
-		dials:   map[string]dialTiming{},
+		timings: map[string]dialTiming{},
 	}
 	p.ctx, p.cancel = context.WithCancel(context.Background())
 	if !allowPrivate {
@@ -87,6 +96,9 @@ func newProxy(allowPrivate bool, timeout time.Duration) (*proxy, error) {
 		ResponseHeaderTimeout:  timeout,
 		MaxResponseHeaderBytes: 1 << 20,
 		ForceAttemptHTTP2:      false, // plain-HTTP forwarding only; HTTPS is tunnelled
+		MaxIdleConns:           16,
+		MaxIdleConnsPerHost:    4,
+		IdleConnTimeout:        10 * time.Second,
 	}
 	p.rp = &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
@@ -142,13 +154,6 @@ func (p *proxy) untrack(c net.Conn) {
 	c.Close()
 }
 
-// anyBlocked reports whether the guard refused any dial in this run.
-func (p *proxy) anyBlocked() bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return len(p.blocked) > 0
-}
-
 // wasBlocked reports whether the guard refused a dial to host.
 func (p *proxy) wasBlocked(host string) bool {
 	p.mu.Lock()
@@ -160,7 +165,7 @@ func (p *proxy) wasBlocked(host string) bool {
 func (p *proxy) timing(hostport string) (dialTiming, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	t, ok := p.dials[strings.ToLower(hostport)]
+	t, ok := p.timings[strings.ToLower(hostport)]
 	return t, ok
 }
 
@@ -237,7 +242,8 @@ func (p *proxy) tunnel(w http.ResponseWriter, r *http.Request) {
 	if _, err := io.WriteString(client, "HTTP/1.1 200 Connection established\r\n\r\n"); err != nil {
 		return
 	}
-	done := make(chan struct{}, 2)
+	const fromClient, fromTarget = 1, 2
+	done := make(chan int, 2)
 	go func() {
 		// Bytes the browser sent after the CONNECT line (e.g. TLS
 		// ClientHello) may already sit in the server's read buffer.
@@ -246,17 +252,29 @@ func (p *proxy) tunnel(w http.ResponseWriter, r *http.Request) {
 			target.Write(b)
 		}
 		io.Copy(target, client)
-		done <- struct{}{}
+		done <- fromClient
 	}()
 	go func() {
 		io.Copy(client, target)
-		done <- struct{}{}
+		done <- fromTarget
 	}()
-	// When either side ends, end both: a half-open tunnel would hold its
-	// slot for as long as the other side keeps its end open.
-	<-done
-	client.Close()
-	target.Close()
+	// When the browser's side ends, end both. When the target's side ends
+	// first, pass the close on and give the browser a moment to read the
+	// rest and finish its side, so the tail of a response is not reset.
+	// Either way a half-open tunnel cannot hold its slot.
+	if first := <-done; first == fromClient {
+		client.Close()
+		target.Close()
+	} else {
+		if cw, ok := client.(interface{ CloseWrite() error }); ok {
+			cw.CloseWrite()
+		}
+		client.SetReadDeadline(time.Now().Add(2 * time.Second))
+		<-done
+		client.Close()
+		target.Close()
+		return
+	}
 	<-done
 }
 
@@ -264,6 +282,18 @@ func (p *proxy) tunnel(w http.ResponseWriter, r *http.Request) {
 // private targets are allowed. The dialer's Control hook checks the exact
 // address again at connect time.
 func (p *proxy) dial(ctx context.Context, network, addr string) (net.Conn, error) {
+	// The run ends every dial, including ones the HTTP transport keeps
+	// going after their request was canceled.
+	ctx, cancel := context.WithTimeout(ctx, p.timeout)
+	defer cancel()
+	stop := context.AfterFunc(p.ctx, cancel)
+	defer stop()
+	select {
+	case p.dials <- struct{}{}:
+		defer func() { <-p.dials }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, err
@@ -304,12 +334,18 @@ func (p *proxy) dial(ctx context.Context, network, addr string) (net.Conn, error
 			lastErr = errors.New("refusing to proxy to the proxy itself")
 			continue
 		}
-		c, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		var c net.Conn
+		var err error
+		if p.allowed != nil {
+			c, err = guardedDial(ctx, dialer, network, net.JoinHostPort(ip.String(), port))
+		} else {
+			c, err = dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		}
 		if err == nil {
 			key := net.JoinHostPort(host, port)
 			p.mu.Lock()
-			if _, ok := p.dials[key]; !ok {
-				p.dials[key] = dialTiming{dns: dnsDone.Sub(start), connect: time.Since(dnsDone)}
+			if _, ok := p.timings[key]; !ok {
+				p.timings[key] = dialTiming{dns: dnsDone.Sub(start), connect: time.Since(dnsDone)}
 			}
 			p.mu.Unlock()
 			return c, nil

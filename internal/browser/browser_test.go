@@ -6,7 +6,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"net/netip"
 	"os"
 	"regexp"
 	"strings"
@@ -246,16 +245,21 @@ func TestRunCountsFilteredMessagesExactly(t *testing.T) {
 	srv := serve(t, map[string]string{
 		// More third-party noise than any sample keeps, then one
 		// first-party error from /app.js.
-		"/":       `<!doctype html><p>x</p><script>for (let i = 0; i < 600; i++) console.error("noise " + i);</script><script src="/app.js"></script>`,
+		"/": `<!doctype html><p>x</p><script>for (let i = 0; i < 600; i++) console.error("noise " + i);
+fetch("/missing/" + "a".repeat(600) + "TAIL").catch(() => {});</script><script src="/app.js"></script>`,
 		"/app.js": `console.error("cart failed");`,
 	})
 	srvURL = srv.URL
 	appFilter := "^" + regexp.QuoteMeta(srvURL+"/app.js")
-	res := r.Run(context.Background(), browserSpec(srv.URL+"/",
+	spec := browserSpec(srv.URL+"/",
 		check.Assertion{Source: check.SourceConsoleErrors, Path: "cart failed", Op: check.OpEq, Value: "1"},
 		check.Assertion{Source: check.SourceConsoleErrors, Path: appFilter, Op: check.OpEq, Value: "1"},
 		check.Assertion{Source: check.SourceConsoleErrors, Op: check.OpEq, Value: "601"},
-	))
+		// Filters see the full URL, not the clipped one kept for display.
+		check.Assertion{Source: check.SourceFailedRequests, Path: "TAIL$", Op: check.OpEq, Value: "1"},
+	)
+	spec.Browser.WaitUntil = check.WaitNetworkIdle
+	res := r.Run(context.Background(), spec)
 	if !res.OK {
 		t.Fatalf("filtered counts: %q %+v", res.Error, res.Assertions)
 	}
@@ -299,9 +303,7 @@ func TestRunBlocksPrivateSubresources(t *testing.T) {
 	internalTLS.StartTLS()
 	defer internalTLS.Close()
 
-	old := publicAddr
-	publicAddr = func(ip netip.Addr) bool { return ip == netip.MustParseAddr("127.0.0.1") }
-	defer func() { publicAddr = old }()
+	allowOnlyIPv4Loopback(t)
 
 	srv := serve(t, map[string]string{
 		"/": `<!doctype html><html><body><p>public page</p>
@@ -362,5 +364,48 @@ func TestSelfTest(t *testing.T) {
 	defer cancel()
 	if err := r.SelfTest(ctx); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestRunClientSideRedirectToFailures: a page that navigates itself to a
+// refused or unreachable target must not pass on the first document.
+func TestRunClientSideRedirectToFailures(t *testing.T) {
+	r := testRunner(t, false)
+	ln6, err := net.Listen("tcp", "[::1]:0")
+	if err != nil {
+		t.Skip("no IPv6 loopback")
+	}
+	internal := &httptest.Server{Listener: ln6, Config: &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})}}
+	internal.StartTLS()
+	defer internal.Close()
+	closed, _ := net.Listen("tcp", "127.0.0.1:0")
+	closedAddr := closed.Addr().String()
+	closed.Close()
+
+	allowOnlyIPv4Loopback(t)
+
+	var target string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprintf(w, `<!doctype html><title>start</title><p>start</p><script>setTimeout(() => location.href = %q, 50)</script>`, target)
+	}))
+	defer srv.Close()
+	cases := map[string]string{
+		internal.URL + "/admin":        "blocked: target address is not public",
+		"https://" + closedAddr + "/x": "navigation to https://" + closedAddr + "/x failed: net::ERR_TUNNEL_CONNECTION_FAILED",
+	}
+	for tgt, want := range cases {
+		target = tgt
+		s := browserSpec(srv.URL + "/")
+		s.Browser.WaitUntil = check.WaitNetworkIdle
+		res := r.Run(context.Background(), s)
+		if res.OK {
+			t.Errorf("%s: passed on the first document", tgt)
+			continue
+		}
+		if want != "" && res.Error != want {
+			t.Errorf("%s: error %q, want %q", tgt, res.Error, want)
+		}
+		t.Logf("%s: %q status=%d", tgt, res.Error, res.StatusCode)
 	}
 }

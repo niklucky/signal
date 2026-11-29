@@ -124,9 +124,7 @@ func TestProxyRefusesMappedAndMixedAddresses(t *testing.T) {
 
 	// A name resolving to both a refused and an allowed address only ever
 	// dials the allowed one.
-	old := publicAddr
-	publicAddr = func(ip netip.Addr) bool { return ip == netip.MustParseAddr("127.0.0.1") }
-	defer func() { publicAddr = old }()
+	allowOnlyIPv4Loopback(t)
 	p2, err := newProxy(false, 2*time.Second)
 	if err != nil {
 		t.Fatal(err)
@@ -210,4 +208,15 @@ func TestProxyBoundsWorkInFlight(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("second tunnel never got the slot")
 	}
+}
+
+// allowOnlyIPv4Loopback makes the guard treat 127.0.0.1 as the only allowed
+// address (standing in for the public internet) and [::1] as internal.
+func allowOnlyIPv4Loopback(t *testing.T) {
+	oldAddr, oldDial := publicAddr, guardedDial
+	publicAddr = func(ip netip.Addr) bool { return ip == netip.MustParseAddr("127.0.0.1") }
+	guardedDial = func(ctx context.Context, d *net.Dialer, network, addr string) (net.Conn, error) {
+		return d.DialContext(ctx, network, addr)
+	}
+	t.Cleanup(func() { publicAddr, guardedDial = oldAddr, oldDial })
 }

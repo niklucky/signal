@@ -25,9 +25,14 @@ import (
 // and dial timings to that run.
 type proxy struct {
 	// allowed reports whether an address may be dialed; nil allows all.
-	allowed  func(netip.Addr) bool
-	timeout  time.Duration
-	resolver *net.Resolver
+	allowed func(netip.Addr) bool
+	timeout time.Duration
+	lookup  func(ctx context.Context, host string) ([]netip.Addr, error)
+	// slots bounds proxied requests and tunnels in flight, taken before
+	// any DNS lookup or dial; ctx ends when the run's proxy closes.
+	slots  chan struct{}
+	ctx    context.Context
+	cancel context.CancelFunc
 
 	ln  net.Listener
 	srv *http.Server
@@ -48,12 +53,13 @@ type dialTiming struct {
 // errBlocked marks a dial refused because the target is not public.
 var errBlocked = check.ErrPrivateTarget
 
-// maxTunnels bounds concurrent CONNECT tunnels per run.
-const maxTunnels = 256
+// maxInflight bounds concurrent proxied requests and tunnels per run
+// (a variable so tests can lower it).
+var maxInflight = 128
 
 // publicAddr is the guard applied without AllowPrivate (a variable so tests
 // can allow one loopback address and block another).
-var publicAddr = check.IsPublicAddr
+var publicAddr = check.AllowedTarget
 
 func newProxy(allowPrivate bool, timeout time.Duration) (*proxy, error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -61,13 +67,17 @@ func newProxy(allowPrivate bool, timeout time.Duration) (*proxy, error) {
 		return nil, err
 	}
 	p := &proxy{
-		timeout:  timeout,
-		resolver: net.DefaultResolver,
-		ln:       ln,
-		conns:    map[net.Conn]struct{}{},
-		blocked:  map[string]bool{},
-		dials:    map[string]dialTiming{},
+		timeout: timeout,
+		lookup: func(ctx context.Context, host string) ([]netip.Addr, error) {
+			return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+		},
+		slots:   make(chan struct{}, maxInflight),
+		ln:      ln,
+		conns:   map[net.Conn]struct{}{},
+		blocked: map[string]bool{},
+		dials:   map[string]dialTiming{},
 	}
+	p.ctx, p.cancel = context.WithCancel(context.Background())
 	if !allowPrivate {
 		p.allowed = publicAddr
 	}
@@ -102,6 +112,7 @@ func (p *proxy) addr() string { return p.ln.Addr().String() }
 
 // close stops the proxy and cuts every connection of the run.
 func (p *proxy) close() {
+	p.cancel()
 	p.mu.Lock()
 	p.closed = true
 	conns := p.conns
@@ -117,7 +128,7 @@ func (p *proxy) close() {
 func (p *proxy) track(c net.Conn) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.closed || len(p.conns) >= 2*maxTunnels {
+	if p.closed {
 		return false
 	}
 	p.conns[c] = struct{}{}
@@ -154,6 +165,21 @@ func (p *proxy) timing(hostport string) (dialTiming, bool) {
 }
 
 func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// Take a slot before resolving or dialing anything, so a hostile page
+	// cannot pile up lookups and sockets; waiting ends with the run.
+	select {
+	case p.slots <- struct{}{}:
+		defer func() { <-p.slots }()
+	case <-r.Context().Done():
+		return
+	case <-p.ctx.Done():
+		return
+	}
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	stop := context.AfterFunc(p.ctx, cancel)
+	defer stop()
+	r = r.WithContext(ctx)
 	switch {
 	case r.Method == http.MethodConnect:
 		p.tunnel(w, r)
@@ -220,24 +246,18 @@ func (p *proxy) tunnel(w http.ResponseWriter, r *http.Request) {
 			target.Write(b)
 		}
 		io.Copy(target, client)
-		closeWrite(target)
 		done <- struct{}{}
 	}()
 	go func() {
 		io.Copy(client, target)
-		closeWrite(client)
 		done <- struct{}{}
 	}()
+	// When either side ends, end both: a half-open tunnel would hold its
+	// slot for as long as the other side keeps its end open.
 	<-done
+	client.Close()
+	target.Close()
 	<-done
-}
-
-func closeWrite(c net.Conn) {
-	if tc, ok := c.(interface{ CloseWrite() error }); ok {
-		tc.CloseWrite()
-	} else {
-		c.Close()
-	}
 }
 
 // dial resolves and connects to addr, refusing non-public addresses unless
@@ -254,7 +274,7 @@ func (p *proxy) dial(ctx context.Context, network, addr string) (net.Conn, error
 	if ip, err := netip.ParseAddr(host); err == nil {
 		ips = []netip.Addr{ip}
 	} else {
-		ips, err = p.resolver.LookupNetIP(ctx, "ip", host)
+		ips, err = p.lookup(ctx, host)
 		if err != nil {
 			return nil, err
 		}

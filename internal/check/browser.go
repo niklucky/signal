@@ -22,9 +22,6 @@ const (
 	// MaxPageMessages caps the JS errors, console errors and failed requests
 	// an agent reports per run (the counts stay exact).
 	MaxPageMessages = 20
-	// MaxCollected caps how many page messages of each kind a runner keeps
-	// for assertion filters.
-	MaxCollected = 500
 )
 
 // Wait conditions: when a page counts as loaded.
@@ -129,8 +126,14 @@ func BrowserSources() []string {
 // BrowserOpsFor returns the operators valid for a browser assertion source.
 func BrowserOpsFor(source string) []string { return slices.Clone(browserSourceOps[source]) }
 
-// countSource reports whether a source counts page messages; their Path is
-// an optional regular expression that selects which messages count.
+// CountKey identifies the count of a source's messages matching filter.
+func CountKey(source, filter string) string { return source + "\n" + filter }
+
+// IsCountSource reports whether a source counts page messages; their Path
+// is an optional regular expression selecting which messages count (it
+// matches a message's text or its URL).
+func IsCountSource(source string) bool { return countSource(source) }
+
 func countSource(source string) bool {
 	return source == SourceJSErrors || source == SourceConsoleErrors || source == SourceFailedRequests
 }
@@ -220,10 +223,10 @@ type PageState struct {
 	TotalMS    float64
 	Result     *BrowserResult
 	Text       string // visible text, possibly cut short
-	// All collected messages (up to a cap), for assertion filters.
-	JSErrors, ConsoleErrors []PageMessage
-	FailedRequests          []FailedRequest
-	Selectors               map[string]SelectorMatch
+	// Counts of messages matching each filter used by an assertion, by
+	// CountKey; counted as events arrived, so they are exact.
+	Counts    map[string]int
+	Selectors map[string]SelectorMatch
 }
 
 // EvaluateBrowser evaluates browser assertions. Without an explicit status
@@ -318,30 +321,24 @@ func extractBrowser(a Assertion, st *PageState) (actual string, present, numeric
 	case SourceCLS:
 		return opt(r.CLS)
 	case SourceJSErrors:
-		return countMessages(a.Path, r.JSErrorCount, st.JSErrors, func(m PageMessage) string { return m.Text + " " + m.URL })
+		return countOf(a, r.JSErrorCount, st)
 	case SourceConsoleErrors:
-		return countMessages(a.Path, r.ConsoleErrorCount, st.ConsoleErrors, func(m PageMessage) string { return m.Text + " " + m.URL })
+		return countOf(a, r.ConsoleErrorCount, st)
 	case SourceFailedRequests:
-		return countMessages(a.Path, r.FailedRequestCount, st.FailedRequests, func(f FailedRequest) string { return f.URL })
+		return countOf(a, r.FailedRequestCount, st)
 	}
 	return "", false, false, fmt.Errorf("unknown assertion source %q", a.Source)
 }
 
-// countMessages counts all messages, or only those matching filter (a
-// regular expression over the message text and URL).
-func countMessages[T any](filter string, total int, items []T, key func(T) string) (string, bool, bool, error) {
-	if filter == "" {
+// countOf returns the total for an unfiltered assertion, or the exact count
+// of messages matching its filter.
+func countOf(a Assertion, total int, st *PageState) (string, bool, bool, error) {
+	if a.Path == "" {
 		return strconv.Itoa(total), true, true, nil
 	}
-	re, err := regexp.Compile(filter)
-	if err != nil {
-		return "", false, false, fmt.Errorf("invalid filter regular expression: %v", err)
-	}
-	n := 0
-	for _, it := range items {
-		if re.MatchString(key(it)) {
-			n++
-		}
+	n, ok := st.Counts[CountKey(a.Source, a.Path)]
+	if !ok {
+		return "", false, false, errors.New("filter was not evaluated")
 	}
 	return strconv.Itoa(n), true, true, nil
 }

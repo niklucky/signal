@@ -3,6 +3,7 @@ package check
 import (
 	"context"
 	"crypto/x509"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -375,5 +376,27 @@ func TestRedirectPhasesConsistent(t *testing.T) {
 	}
 	if phases := tm.DNSMS + tm.ConnectMS + tm.TLSMS; phases > tm.TTFBMS+0.5 || tm.TTFBMS > tm.TotalMS+0.5 {
 		t.Fatalf("inconsistent phases: %+v", tm)
+	}
+}
+
+func TestAllowedTargetRefusesHostAddresses(t *testing.T) {
+	as, err := net.InterfaceAddrs()
+	if err != nil || len(as) == 0 {
+		t.Skip("no interface addresses")
+	}
+	for _, a := range as {
+		p, err := netip.ParsePrefix(a.String())
+		if err != nil {
+			continue
+		}
+		if !isHostAddr(p.Addr()) || AllowedTarget(p.Addr()) {
+			t.Errorf("own address %s allowed", p.Addr())
+		}
+	}
+	if isHostAddr(netip.MustParseAddr("8.8.8.8")) {
+		t.Error("8.8.8.8 reported as a host address")
+	}
+	if !AllowedTarget(netip.MustParseAddr("8.8.8.8")) {
+		t.Error("public address refused")
 	}
 }

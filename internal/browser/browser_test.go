@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"os"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -175,14 +176,102 @@ func TestRunBlocksPrivateTargets(t *testing.T) {
 	_, port, _ := net.SplitHostPort(srv.Listener.Addr().String())
 	// Chromium bypasses proxies for loopback by default; both forms must
 	// still go through the guard.
-	for _, u := range []string{srv.URL + "/", "http://localhost:" + port + "/"} {
-		res := r.Run(context.Background(), browserSpec(u))
-		if res.OK || res.Error != "blocked: target address is not public" {
-			t.Errorf("%s: expected blocked, got ok=%v %q", u, res.OK, res.Error)
+	tlsSrv := httptest.NewTLSServer(srv.Config.Handler)
+	defer tlsSrv.Close()
+	for _, u := range []string{srv.URL + "/", "http://localhost:" + port + "/", tlsSrv.URL + "/"} {
+		spec := browserSpec(u)
+		spec.Browser.WaitForSelector = "#never" // must not wait on the proxy's error page
+		start := time.Now()
+		res := r.Run(context.Background(), spec)
+		if res.OK || res.Error != "blocked: target address is not public" || res.StatusCode != 0 {
+			t.Errorf("%s: expected blocked, got ok=%v status=%d %q", u, res.OK, res.StatusCode, res.Error)
+		}
+		if d := time.Since(start); d > 8*time.Second {
+			t.Errorf("%s: blocked run took %s", u, d)
 		}
 	}
 	if hits.Load() != 0 {
 		t.Fatalf("private server was reached %d times", hits.Load())
+	}
+}
+
+func TestRunNetworkIdleWaitsForLateFrames(t *testing.T) {
+	r := testRunner(t, true)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/frame" {
+			w.Header().Set("Content-Type", "text/html")
+			fmt.Fprint(w, "<p>start")
+			w.(http.Flusher).Flush()
+			time.Sleep(1500 * time.Millisecond) // the frame's document keeps streaming
+			fmt.Fprint(w, " end</p>")
+			return
+		}
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, `<!doctype html><p>main</p><script>
+addEventListener("load", () => { const f = document.createElement("iframe"); f.src = "/frame"; document.body.appendChild(f); });
+</script>`)
+	}))
+	defer srv.Close()
+	s := browserSpec(srv.URL + "/")
+	s.Browser.WaitUntil = check.WaitNetworkIdle
+	res := r.Run(context.Background(), s)
+	if !res.OK || res.Timings.TotalMS < 1500 {
+		t.Fatalf("network idle did not wait for the late frame: ok=%v %q total=%.0f ms", res.OK, res.Error, res.Timings.TotalMS)
+	}
+}
+
+func TestRunReportsTheFinalDocument(t *testing.T) {
+	r := testRunner(t, true)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		if r.URL.Path == "/broken" {
+			w.WriteHeader(http.StatusInternalServerError)
+			fmt.Fprint(w, "<title>Error</title><h1>Internal error</h1>")
+			return
+		}
+		fmt.Fprint(w, `<!doctype html><title>Loading</title><script>location.replace("/broken")</script>`)
+	}))
+	defer srv.Close()
+	s := browserSpec(srv.URL + "/")
+	s.Browser.WaitUntil = check.WaitNetworkIdle
+	res := r.Run(context.Background(), s)
+	if res.OK || res.StatusCode != 500 || res.Browser.Title != "Error" || !strings.HasSuffix(res.Browser.FinalURL, "/broken") {
+		t.Fatalf("client-side redirect to a 500: ok=%v status=%d title=%q url=%q", res.OK, res.StatusCode, res.Browser.Title, res.Browser.FinalURL)
+	}
+}
+
+func TestRunCountsFilteredMessagesExactly(t *testing.T) {
+	r := testRunner(t, true)
+	var srvURL string
+	srv := serve(t, map[string]string{
+		// More third-party noise than any sample keeps, then one
+		// first-party error from /app.js.
+		"/":       `<!doctype html><p>x</p><script>for (let i = 0; i < 600; i++) console.error("noise " + i);</script><script src="/app.js"></script>`,
+		"/app.js": `console.error("cart failed");`,
+	})
+	srvURL = srv.URL
+	appFilter := "^" + regexp.QuoteMeta(srvURL+"/app.js")
+	res := r.Run(context.Background(), browserSpec(srv.URL+"/",
+		check.Assertion{Source: check.SourceConsoleErrors, Path: "cart failed", Op: check.OpEq, Value: "1"},
+		check.Assertion{Source: check.SourceConsoleErrors, Path: appFilter, Op: check.OpEq, Value: "1"},
+		check.Assertion{Source: check.SourceConsoleErrors, Op: check.OpEq, Value: "601"},
+	))
+	if !res.OK {
+		t.Fatalf("filtered counts: %q %+v", res.Error, res.Assertions)
+	}
+	if len(res.Browser.ConsoleErrors) != check.MaxPageMessages || res.Browser.ConsoleErrorCount != 601 {
+		t.Errorf("sample %d, count %d", len(res.Browser.ConsoleErrors), res.Browser.ConsoleErrorCount)
+	}
+}
+
+func TestRunBlocksPopups(t *testing.T) {
+	r := testRunner(t, true)
+	srv := serve(t, map[string]string{
+		"/": `<!doctype html><p id="r"></p><script>document.getElementById("r").textContent = window.open("about:blank") ? "opened" : "blocked";</script>`,
+	})
+	res := r.Run(context.Background(), browserSpec(srv.URL+"/", check.Assertion{Source: check.SourceSelector, Path: "#r", Op: check.OpEq, Value: "blocked"}))
+	if !res.OK {
+		t.Fatalf("popup was not blocked: %q %+v", res.Error, res.Assertions)
 	}
 }
 

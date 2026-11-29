@@ -69,14 +69,9 @@ func TestEvaluateBrowser(t *testing.T) {
 		Result: &BrowserResult{Title: "Shop – Home", FinalURL: "https://shop.example.com/en/", LCPMS: &lcp,
 			TextLength: 120, JSErrorCount: 2, FailedRequestCount: 3},
 		Text: "Welcome to the shop. Free shipping.",
-		JSErrors: []PageMessage{
-			{Text: "TypeError: x is undefined", URL: "https://shop.example.com/app.js"},
-			{Text: "Script error.", URL: "https://ads.example.net/tag.js"},
-		},
-		FailedRequests: []FailedRequest{
-			{URL: "https://ads.example.net/px", Status: 404},
-			{URL: "https://ads.example.net/px2", Error: "net::ERR_FAILED"},
-			{URL: "https://shop.example.com/api/cart", Status: 500},
+		Counts: map[string]int{
+			CountKey(SourceJSErrors, `shop\.example\.com`):                 1,
+			CountKey(SourceFailedRequests, `^https://shop\.example\.com/`): 1,
 		},
 		Selectors: map[string]SelectorMatch{
 			".price": {Found: true, Text: "42 EUR"},
@@ -113,6 +108,9 @@ func TestEvaluateBrowser(t *testing.T) {
 		if len(res) != 2 || res[0].Source != SourceStatusCode {
 			t.Errorf("case %d: implicit status assertion missing: %+v", i, res)
 		}
+	}
+	if ok, res := EvaluateBrowser([]Assertion{{Source: SourceJSErrors, Path: "unknown", Op: OpEq, Value: "0"}}, st); ok || res[1].Message != "filter was not evaluated" {
+		t.Errorf("unevaluated filter: %+v", res)
 	}
 	_, res := EvaluateBrowser([]Assertion{{Source: SourceFCP, Op: OpLt, Value: "1"}}, st)
 	if res[1].Message != "fcp was not reported by the browser" {

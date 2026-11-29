@@ -14,12 +14,14 @@ import (
 	"net"
 	"net/url"
 	"os/exec"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/chromedp/cdproto/browser"
+	"github.com/chromedp/cdproto/cdp"
 	"github.com/chromedp/cdproto/log"
 	"github.com/chromedp/cdproto/network"
 	"github.com/chromedp/cdproto/page"
@@ -128,48 +130,130 @@ func (r *Runner) allocatorOptions(proxyAddr string) []chromedp.ExecAllocatorOpti
 		chromedp.Flag("disable-quic", true),
 		chromedp.Flag("disable-component-update", true),
 		chromedp.Flag("no-pings", true),
+		// chromedp's defaults allow popups; a page could open endless
+		// windows that nothing here watches.
+		chromedp.Flag("disable-popup-blocking", false),
+		// Always explicit: without it chromedp silently adds --no-sandbox
+		// when the agent runs as root.
+		chromedp.Flag("no-sandbox", r.opts.NoSandbox),
 	)
-	if r.opts.NoSandbox {
-		opts = append(opts, chromedp.NoSandbox)
-	}
 	return opts
+}
+
+// maxTracked bounds the per-request bookkeeping of a run; a page making
+// more requests than this is not tracked further.
+const maxTracked = 10_000
+
+// reqInfo is what the collector keeps about a request until it ends.
+type reqInfo struct {
+	url, method string
+}
+
+// countFilter counts page messages matching an assertion's filter, exactly,
+// as events arrive (the kept messages are only a sample).
+type countFilter struct {
+	key    string
+	source string
+	re     *regexp.Regexp
+	n      int
 }
 
 // collector gathers page events during a run.
 type collector struct {
-	mu            sync.Mutex
-	inflight      map[network.RequestID]network.ResourceType
-	lastActivity  time.Time
-	requests      int
-	transfer      int64
-	reqs          map[network.RequestID]*network.Request
+	mu           sync.Mutex
+	mainFrame    cdp.FrameID
+	inflight     map[network.RequestID]network.ResourceType
+	frameDocs    map[cdp.FrameID]network.RequestID // subframe documents in flight
+	lastActivity time.Time
+	requests     int
+	transfer     int64
+	reqs         map[network.RequestID]reqInfo
+	failedSeen   map[network.RequestID]bool
+	filters      []*countFilter
+
 	jsErrors      []check.PageMessage
 	jsCount       int
 	consoleErrors []check.PageMessage
 	consoleCount  int
 	failed        []check.FailedRequest
 	failedCount   int
-	failedIDs     map[network.RequestID]bool
+
+	// The latest main-frame document: client-side navigations replace it.
+	docStatus int
+	docURL    string
 }
 
-func newCollector() *collector {
-	return &collector{
+func newCollector(assertions []check.Assertion) *collector {
+	c := &collector{
 		inflight:     map[network.RequestID]network.ResourceType{},
-		reqs:         map[network.RequestID]*network.Request{},
-		failedIDs:    map[network.RequestID]bool{},
+		frameDocs:    map[cdp.FrameID]network.RequestID{},
+		reqs:         map[network.RequestID]reqInfo{},
+		failedSeen:   map[network.RequestID]bool{},
 		lastActivity: time.Now(),
+	}
+	seen := map[string]bool{}
+	for _, a := range assertions {
+		key := check.CountKey(a.Source, a.Path)
+		if a.Path == "" || seen[key] || !check.IsCountSource(a.Source) {
+			continue
+		}
+		if re, err := regexp.Compile(a.Path); err == nil {
+			seen[key] = true
+			c.filters = append(c.filters, &countFilter{key: key, source: a.Source, re: re})
+		}
+	}
+	return c
+}
+
+func (c *collector) setMainFrame(id cdp.FrameID) {
+	c.mu.Lock()
+	c.mainFrame = id
+	c.mu.Unlock()
+}
+
+// count records a message for the filters of source: a filter matches when
+// its expression matches any of the given texts (message text or URL).
+func (c *collector) count(source string, texts ...string) {
+	for _, f := range c.filters {
+		if f.source != source {
+			continue
+		}
+		for _, t := range texts {
+			if t != "" && f.re.MatchString(t) {
+				f.n++
+				break
+			}
+		}
 	}
 }
 
 func (c *collector) addFailed(id network.RequestID, f check.FailedRequest) {
-	if c.failedIDs[id] {
+	if c.failedSeen[id] {
 		return // e.g. a 404 whose body then failed to load
 	}
-	c.failedIDs[id] = true
+	if len(c.failedSeen) < maxTracked {
+		c.failedSeen[id] = true
+	}
 	c.failedCount++
-	if len(c.failed) < check.MaxCollected {
+	c.count(check.SourceFailedRequests, f.URL)
+	if len(c.failed) < check.MaxPageMessages {
 		c.failed = append(c.failed, f)
 	}
+}
+
+func (c *collector) addMessage(list *[]check.PageMessage, count *int, source string, m check.PageMessage) {
+	*count++
+	c.count(source, m.Text, m.URL)
+	if len(*list) < check.MaxPageMessages {
+		*list = append(*list, m)
+	}
+}
+
+// done forgets a request that ended.
+func (c *collector) done(id network.RequestID) {
+	delete(c.inflight, id)
+	delete(c.reqs, id)
+	delete(c.failedSeen, id)
 }
 
 func (c *collector) handle(ev any) {
@@ -179,70 +263,90 @@ func (c *collector) handle(ev any) {
 	case *network.EventRequestWillBeSent:
 		c.lastActivity = time.Now()
 		c.requests++
-		c.inflight[e.RequestID] = e.Type
-		if e.Request != nil {
-			c.reqs[e.RequestID] = e.Request
+		if len(c.inflight) < maxTracked {
+			c.inflight[e.RequestID] = e.Type
+		}
+		if e.Request != nil && len(c.reqs) < maxTracked {
+			c.reqs[e.RequestID] = reqInfo{url: clipURL(e.Request.URL), method: clip(e.Request.Method, 16)}
+		}
+		if e.Type == network.ResourceTypeDocument && e.FrameID != c.mainFrame && len(c.frameDocs) < maxTracked {
+			c.frameDocs[e.FrameID] = e.RequestID
 		}
 	case *network.EventResponseReceived:
 		c.lastActivity = time.Now()
-		if e.Type == network.ResourceTypeDocument {
-			// Frame navigations may never report LoadingFinished to this
-			// session; their load is covered by the load event instead.
+		if e.Type == network.ResourceTypeDocument && e.FrameID == c.mainFrame && e.Response != nil {
+			// Main-frame documents count as loaded by the load event (or a
+			// later navigation); their status and URL describe the page.
 			delete(c.inflight, e.RequestID)
+			c.docStatus, c.docURL = int(e.Response.Status), e.Response.URL
 		}
 		if e.Response != nil && e.Response.Status >= 400 && !isFavicon(e.Type, e.Response.URL) {
 			f := check.FailedRequest{URL: clipURL(e.Response.URL), Type: string(e.Type), Status: int(e.Response.Status)}
-			if r := c.reqs[e.RequestID]; r != nil {
-				f.Method = r.Method
+			if r, ok := c.reqs[e.RequestID]; ok {
+				f.Method = r.method
 			}
 			c.addFailed(e.RequestID, f)
 		}
 	case *network.EventLoadingFinished:
 		c.lastActivity = time.Now()
 		c.transfer += int64(e.EncodedDataLength)
-		delete(c.inflight, e.RequestID)
+		c.done(e.RequestID)
 	case *network.EventLoadingFailed:
 		c.lastActivity = time.Now()
-		delete(c.inflight, e.RequestID)
-		if e.Canceled {
-			break // aborted by the page or by navigation, not a failure
+		r, known := c.reqs[e.RequestID]
+		if !e.Canceled && !(known && isFavicon(e.Type, r.url)) {
+			// Canceled: aborted by the page or by navigation, not a failure.
+			c.addFailed(e.RequestID, check.FailedRequest{URL: r.url, Method: r.method, Type: string(e.Type), Error: e.ErrorText})
 		}
-		f := check.FailedRequest{Type: string(e.Type), Error: e.ErrorText}
-		if r := c.reqs[e.RequestID]; r != nil {
-			if isFavicon(e.Type, r.URL) {
-				break
-			}
-			f.URL, f.Method = clipURL(r.URL), r.Method
-		}
-		c.addFailed(e.RequestID, f)
+		c.done(e.RequestID)
+	case *page.EventFrameStoppedLoading:
+		// A subframe's document may never report LoadingFinished to this
+		// session; the frame finishing (or going away) ends it.
+		c.frameDone(e.FrameID)
+	case *page.EventFrameDetached:
+		c.frameDone(e.FrameID)
 	case *cdpruntime.EventExceptionThrown:
-		c.jsCount++
-		if d := e.ExceptionDetails; d != nil && len(c.jsErrors) < check.MaxCollected {
+		if d := e.ExceptionDetails; d != nil {
 			text := d.Text
 			if d.Exception != nil && d.Exception.Description != "" {
 				text = d.Exception.Description
 			}
-			c.jsErrors = append(c.jsErrors, check.PageMessage{Text: clipText(firstLine(text)), URL: clipURL(d.URL)})
+			c.addMessage(&c.jsErrors, &c.jsCount, check.SourceJSErrors, check.PageMessage{Text: clipText(firstLine(text)), URL: clipURL(d.URL)})
+		} else {
+			c.jsCount++
 		}
 	case *cdpruntime.EventConsoleAPICalled:
 		if e.Type != cdpruntime.APITypeError && e.Type != cdpruntime.APITypeAssert {
 			break
 		}
-		c.consoleCount++
-		if len(c.consoleErrors) < check.MaxCollected {
-			c.consoleErrors = append(c.consoleErrors, check.PageMessage{Text: clipText(consoleText(e.Args))})
+		m := check.PageMessage{Text: clipText(consoleText(e.Args))}
+		if e.StackTrace != nil && len(e.StackTrace.CallFrames) > 0 {
+			m.URL = clipURL(e.StackTrace.CallFrames[0].URL)
 		}
+		c.addMessage(&c.consoleErrors, &c.consoleCount, check.SourceConsoleErrors, m)
 	case *log.EventEntryAdded:
 		// Network errors are already failed requests; violations and
 		// interventions are noise.
 		if e.Entry == nil || e.Entry.Level != log.LevelError || e.Entry.Source == log.SourceNetwork {
 			break
 		}
-		c.consoleCount++
-		if len(c.consoleErrors) < check.MaxCollected {
-			c.consoleErrors = append(c.consoleErrors, check.PageMessage{Text: clipText(e.Entry.Text), URL: clipURL(e.Entry.URL)})
-		}
+		c.addMessage(&c.consoleErrors, &c.consoleCount, check.SourceConsoleErrors, check.PageMessage{Text: clipText(e.Entry.Text), URL: clipURL(e.Entry.URL)})
 	}
+}
+
+func (c *collector) frameDone(id cdp.FrameID) {
+	if rid, ok := c.frameDocs[id]; ok {
+		c.lastActivity = time.Now()
+		delete(c.inflight, rid)
+		delete(c.frameDocs, id)
+	}
+}
+
+// document returns the latest main-frame document's status and URL.
+func (c *collector) document() (int, string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.docStatus, c.docURL
 }
 
 // isFavicon reports the browser's own favicon request, which pages do not
@@ -348,6 +452,10 @@ const stateScript = `async (selectors, maxText) => {
 
 // Run executes a browser check. Like check.Run it reports problems in
 // Result.Error and never panics on bad input.
+//
+// Status, timings and page state all describe the final main-frame
+// document: when the page navigates on its own (a client-side redirect),
+// the later document counts.
 func (r *Runner) Run(ctx context.Context, s *check.Spec) check.Result {
 	res := check.Result{CheckID: s.ID, StartedAt: time.Now().UTC()}
 	cfg := s.Browser
@@ -367,7 +475,7 @@ func (r *Runner) Run(ctx context.Context, s *check.Spec) check.Result {
 	defer cancelRun()
 	allocCtx, cancelAlloc := chromedp.NewExecAllocator(runCtx, r.allocatorOptions(p.addr())...)
 	defer cancelAlloc()
-	col := newCollector()
+	col := newCollector(cfg.Assertions)
 	tab, cancelTab := chromedp.NewContext(allocCtx)
 	defer cancelTab()
 
@@ -375,7 +483,15 @@ func (r *Runner) Run(ctx context.Context, s *check.Spec) check.Result {
 	// does not eat into the page's timeout.
 	launched := make(chan error, 1)
 	go func() {
-		launched <- chromedp.Run(tab, browser.SetDownloadBehavior(browser.SetDownloadBehaviorBehaviorDeny))
+		launched <- chromedp.Run(tab,
+			browser.SetDownloadBehavior(browser.SetDownloadBehaviorBehaviorDeny),
+			chromedp.ActionFunc(func(ctx context.Context) error {
+				tree, err := page.GetFrameTree().Do(ctx)
+				if err == nil {
+					col.setMainFrame(tree.Frame.ID)
+				}
+				return err
+			}))
 	}()
 	select {
 	case err = <-launched:
@@ -396,39 +512,66 @@ func (r *Runner) Run(ctx context.Context, s *check.Spec) check.Result {
 		col.handle(ev)
 	})
 
+	br := &check.BrowserResult{}
+	res.Browser = br
+	filled := false
+	defer func() {
+		if !filled {
+			col.fill(br)
+		}
+	}()
+	// blocked reports whether the page (or a redirect of it) went to a
+	// refused address. Don't reveal the resolved address in the error (see
+	// check.describeError).
+	blocked := func(navErr error, urls ...string) bool {
+		for _, u := range urls {
+			if u != "" && p.wasBlocked(hostOf(u)) {
+				return true
+			}
+		}
+		// With HTTPS the browser does not say which redirect target the
+		// refused tunnel was for.
+		return navErr != nil && strings.Contains(navErr.Error(), "ERR_TUNNEL_CONNECTION_FAILED") && p.anyBlocked()
+	}
+	setBlocked := func() check.Result {
+		res.StatusCode = 0
+		res.Error = "blocked: " + check.ErrPrivateTarget.Error()
+		return res
+	}
+
 	navCtx, cancelNav := context.WithTimeout(tab, timeout)
 	defer cancelNav()
 	res.StartedAt = time.Now().UTC()
 	start := time.Now()
 	resp, navErr := chromedp.RunResponse(navCtx, chromedp.Navigate(cfg.URL))
+	firstURL := cfg.URL
+	if resp != nil {
+		firstURL = resp.URL
+	}
+	// Check before waiting: a refused plain-HTTP target loads the proxy's
+	// error page, which must not be waited on or reported as the page.
+	if blocked(navErr, firstURL) {
+		res.Timings.TotalMS = ms(time.Since(start))
+		return setBlocked()
+	}
 	if navErr == nil {
 		navErr = r.waitLoaded(navCtx, cfg, col)
 	}
 	res.Timings.TotalMS = ms(time.Since(start))
 
-	br := &check.BrowserResult{}
-	res.Browser = br
-	defer col.fill(br)
-
-	mainURL := cfg.URL
-	if resp != nil {
-		res.StatusCode = int(resp.Status)
-		mainURL = resp.URL
+	status, docURL := col.document()
+	if docURL == "" && resp != nil {
+		status, docURL = int(resp.Status), resp.URL
 	}
-	// The page (or a redirect of it) went to a refused address. A failed
-	// navigation through a refused tunnel counts too: with HTTPS the
-	// browser does not say which redirect target it was.
-	tunnelFailed := navErr != nil && strings.Contains(navErr.Error(), "ERR_TUNNEL_CONNECTION_FAILED")
-	if p.wasBlocked(hostOf(mainURL)) || (resp == nil && p.wasBlocked(hostOf(cfg.URL))) || (tunnelFailed && p.anyBlocked()) {
-		// Don't reveal the resolved address (see check.describeError).
-		res.Error = "blocked: " + check.ErrPrivateTarget.Error()
-		return res
+	res.StatusCode = status
+	if blocked(navErr, docURL) {
+		return setBlocked()
 	}
 	if navErr != nil {
 		res.Error = describeNavError(navErr, navCtx, timeout)
 		return res
 	}
-	if t, ok := p.timing(hostPort(mainURL)); ok {
+	if t, ok := p.timing(hostPort(docURL)); ok {
 		res.Timings.DNSMS, res.Timings.ConnectMS = ms(t.dns), ms(t.connect)
 	}
 
@@ -440,6 +583,9 @@ func (r *Runner) Run(ctx context.Context, s *check.Spec) check.Result {
 		res.Error = "reading page state: " + err.Error()
 		return res
 	}
+	if blocked(nil, st.URL) {
+		return setBlocked()
+	}
 	br.FinalURL, br.Title = clipURL(st.URL), clipText(st.Title)
 	br.DOMContentLoadedMS, br.LoadMS = round(st.DCL), round(st.Load)
 	br.FCPMS, br.LCPMS, br.CLS = roundPtr(st.FCP), roundPtr(st.LCP), st.CLS
@@ -450,14 +596,14 @@ func (r *Runner) Run(ctx context.Context, s *check.Spec) check.Result {
 		res.Timings.TLSMS = round(st.ConnectEnd - st.TLSStart)
 	}
 
-	col.mu.Lock()
+	// One snapshot of the events: the stored result and the assertions
+	// see the same counts even if the page keeps going.
+	counts := col.fill(br)
+	filled = true
 	ps := &check.PageState{
 		StatusCode: res.StatusCode, TotalMS: res.Timings.TotalMS, Result: br, Text: st.Text,
-		JSErrors: col.jsErrors, ConsoleErrors: col.consoleErrors, FailedRequests: col.failed,
-		Selectors: map[string]check.SelectorMatch{},
+		Counts: counts, Selectors: map[string]check.SelectorMatch{},
 	}
-	br.JSErrorCount, br.ConsoleErrorCount, br.FailedRequestCount = col.jsCount, col.consoleCount, col.failedCount
-	col.mu.Unlock()
 	for i, sel := range selectors {
 		if i < len(st.Selectors) {
 			m := st.Selectors[i]
@@ -500,8 +646,9 @@ func (r *Runner) waitLoaded(ctx context.Context, cfg *check.BrowserConfig, col *
 	return nil
 }
 
-// fill copies counts and the first few messages into the result.
-func (c *collector) fill(br *check.BrowserResult) {
+// fill copies counts and the first few messages into the result, and
+// returns the filtered counts (by check.CountKey) at the same moment.
+func (c *collector) fill(br *check.BrowserResult) map[string]int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	br.Requests, br.TransferBytes = c.requests, c.transfer
@@ -509,6 +656,11 @@ func (c *collector) fill(br *check.BrowserResult) {
 	br.JSErrors = head(c.jsErrors, check.MaxPageMessages)
 	br.ConsoleErrors = head(c.consoleErrors, check.MaxPageMessages)
 	br.FailedRequests = head(c.failed, check.MaxPageMessages)
+	counts := make(map[string]int, len(c.filters))
+	for _, f := range c.filters {
+		counts[f.key] = f.n
+	}
+	return counts
 }
 
 func head[T any](s []T, n int) []T {

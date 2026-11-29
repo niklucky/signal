@@ -4,7 +4,9 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"sync"
 	"syscall"
+	"time"
 )
 
 // blockedPrefixes are non-public ranges not covered by the netip.Addr helpers.
@@ -50,6 +52,39 @@ func IsPublicAddr(ip netip.Addr) bool {
 	return true
 }
 
+// hostAddrs caches the addresses of the agent's own interfaces.
+var hostAddrs struct {
+	sync.Mutex
+	at    time.Time
+	addrs map[netip.Addr]bool
+}
+
+// isHostAddr reports whether ip is assigned to one of this host's
+// interfaces. Connections to it are delivered locally, so a public address
+// of the agent itself would expose services meant only for the host.
+func isHostAddr(ip netip.Addr) bool {
+	hostAddrs.Lock()
+	defer hostAddrs.Unlock()
+	if hostAddrs.addrs == nil || time.Since(hostAddrs.at) > 30*time.Second {
+		m := map[netip.Addr]bool{}
+		if as, err := net.InterfaceAddrs(); err == nil {
+			for _, a := range as {
+				if p, err := netip.ParsePrefix(a.String()); err == nil {
+					m[p.Addr().Unmap()] = true
+				}
+			}
+		}
+		hostAddrs.addrs, hostAddrs.at = m, time.Now()
+	}
+	return hostAddrs.addrs[ip.Unmap()]
+}
+
+// AllowedTarget reports whether checks on a shared agent may connect to ip:
+// a public address that does not belong to the agent's own host.
+func AllowedTarget(ip netip.Addr) bool {
+	return IsPublicAddr(ip) && !isHostAddr(ip.WithZone(""))
+}
+
 // publicOnlyControl is a net.Dialer Control hook that refuses connections to
 // non-public addresses. It runs after DNS resolution on the exact address being
 // dialed, so it also defeats DNS rebinding and redirects to internal hosts.
@@ -62,7 +97,7 @@ func publicOnlyControl(_, address string, _ syscall.RawConn) error {
 	if err != nil {
 		return fmt.Errorf("unexpected dial address %q", address)
 	}
-	if !IsPublicAddr(ip) {
+	if !AllowedTarget(ip) {
 		return fmt.Errorf("%w: %s", ErrPrivateTarget, ip)
 	}
 	return nil

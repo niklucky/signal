@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -30,10 +31,13 @@ type proxy struct {
 	lookup  func(ctx context.Context, host string) ([]netip.Addr, error)
 	// slots bounds proxied requests and tunnels in flight, taken before
 	// any DNS lookup or dial; ctx ends when the run's proxy closes.
-	slots  chan struct{}
-	dials  chan struct{} // lookups and dials in progress (the HTTP transport dials detached from requests)
-	ctx    context.Context
-	cancel context.CancelFunc
+	slots chan struct{}
+	dials chan struct{} // lookups and dials in progress (the HTTP transport dials detached from requests)
+	// dialWaiters counts dials waiting for a permit; beyond maxInflight
+	// they fail at once instead of queueing.
+	dialWaiters atomic.Int32
+	ctx         context.Context
+	cancel      context.CancelFunc
 
 	ln  net.Listener
 	srv *http.Server
@@ -269,7 +273,10 @@ func (p *proxy) tunnel(w http.ResponseWriter, r *http.Request) {
 		if cw, ok := client.(interface{ CloseWrite() error }); ok {
 			cw.CloseWrite()
 		}
-		client.SetReadDeadline(time.Now().Add(2 * time.Second))
+		// The drain ends after 2 s whatever the other copy is doing (it may
+		// be blocked writing to the target, not reading).
+		drain := time.AfterFunc(2*time.Second, func() { client.Close(); target.Close() })
+		defer drain.Stop()
 		<-done
 		client.Close()
 		target.Close()
@@ -288,10 +295,16 @@ func (p *proxy) dial(ctx context.Context, network, addr string) (net.Conn, error
 	defer cancel()
 	stop := context.AfterFunc(p.ctx, cancel)
 	defer stop()
+	if p.dialWaiters.Add(1) > int32(maxInflight) {
+		p.dialWaiters.Add(-1)
+		return nil, errors.New("too many connections in progress")
+	}
 	select {
 	case p.dials <- struct{}{}:
+		p.dialWaiters.Add(-1)
 		defer func() { <-p.dials }()
 	case <-ctx.Done():
+		p.dialWaiters.Add(-1)
 		return nil, ctx.Err()
 	}
 	host, port, err := net.SplitHostPort(addr)

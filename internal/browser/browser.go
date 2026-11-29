@@ -319,10 +319,22 @@ func (c *collector) handle(ev any) {
 		if len(c.inflight) < maxTracked {
 			c.inflight[e.RequestID] = e.Type
 		}
-		if e.Request == nil || len(c.reqs) >= maxTracked {
+		if e.Request == nil {
 			break
 		}
 		doc := e.Type == network.ResourceTypeDocument
+		if doc && e.FrameID == c.mainFrame && e.LoaderID != "" {
+			// Main-frame documents are always recorded (navigations are
+			// few; the cap is a backstop): status must never come from a
+			// different document.
+			if d := c.docs[e.LoaderID]; d != nil || len(c.docs) < maxTracked {
+				c.docs[e.LoaderID] = &docInfo{url: clipURL(e.Request.URL)} // a redirect replaces the URL
+				c.docLoader[e.RequestID] = e.LoaderID
+			}
+		}
+		if len(c.reqs) >= maxTracked {
+			break
+		}
 		c.reqs[e.RequestID] = reqInfo{url: clipURL(e.Request.URL), method: clip(e.Request.Method, 16),
 			frame: e.FrameID, doc: doc, matches: c.urlMatches(e.Request.URL)}
 		if doc {
@@ -332,10 +344,6 @@ func (c *collector) handle(ev any) {
 				c.frameDocs[e.FrameID] = set
 			}
 			set[e.RequestID] = true
-			if e.FrameID == c.mainFrame && e.LoaderID != "" && len(c.docs) < maxTracked {
-				c.docs[e.LoaderID] = &docInfo{url: clipURL(e.Request.URL)} // a redirect replaces the URL
-				c.docLoader[e.RequestID] = e.LoaderID
-			}
 		}
 	case *network.EventResponseReceived:
 		c.lastActivity = time.Now()
@@ -645,8 +653,9 @@ func (r *Runner) Run(ctx context.Context, s *check.Spec) check.Result {
 		res.Timings.TotalMS = ms(time.Since(start))
 		return setBlocked()
 	}
+	var readyLoader cdp.LoaderID
 	if navErr == nil {
-		navErr = r.waitLoaded(navCtx, cfg, col)
+		readyLoader, navErr = r.waitLoaded(navCtx, cfg, col)
 	}
 	res.Timings.TotalMS = ms(time.Since(start))
 	if navErr != nil {
@@ -665,16 +674,28 @@ func (r *Runner) Run(ctx context.Context, s *check.Spec) check.Result {
 	collectCtx, cancelCollect := context.WithTimeout(tab, collectTimeout)
 	defer cancelCollect()
 	st, loader, err := readState(collectCtx, selectors)
-	if errors.Is(err, errNavigated) {
-		st, loader, err = readState(collectCtx, selectors) // it navigated meanwhile; once more
+	if err == nil && loader != readyLoader {
+		// The page navigated after it counted as loaded: the wait
+		// conditions must hold for the document that is read.
+		var werr error
+		if readyLoader, werr = r.waitLoaded(navCtx, cfg, col); werr != nil {
+			res.Error = describeNavError(werr, navCtx, timeout)
+			return res
+		}
+		st, loader, err = readState(collectCtx, selectors)
+		if err == nil && loader != readyLoader {
+			err = errNavigated
+		}
 	}
 	if err != nil {
 		res.Error = "reading page state: " + err.Error()
 		return res
 	}
 	d, known := col.doc(loader)
-	if !known && resp != nil {
-		d = docInfo{url: resp.URL, status: int(resp.Status)}
+	if !known {
+		// No network request was seen for this document (e.g. it was
+		// written by script): there is no status to report.
+		d = docInfo{url: st.URL, errText: "the page replaced itself with a document that has no HTTP response"}
 	}
 	if strings.HasPrefix(st.URL, "chrome-error:") {
 		// Chromium's error page: a later navigation of the page failed.
@@ -733,8 +754,33 @@ func (r *Runner) Run(ctx context.Context, s *check.Spec) check.Result {
 	return res
 }
 
-// waitLoaded applies the configured wait conditions after the load event.
-func (r *Runner) waitLoaded(ctx context.Context, cfg *check.BrowserConfig, col *collector) error {
+// waitLoaded applies the configured wait conditions after the load event
+// and returns the loader of the document they held for. If the page
+// navigates while waiting, the conditions are checked again for the new
+// document.
+func (r *Runner) waitLoaded(ctx context.Context, cfg *check.BrowserConfig, col *collector) (cdp.LoaderID, error) {
+	for attempt := 0; ; attempt++ {
+		before, err := mainLoader(ctx)
+		if err != nil {
+			return "", err
+		}
+		if err := r.waitOnce(ctx, cfg, col); err != nil {
+			return "", err
+		}
+		after, err := mainLoader(ctx)
+		if err != nil {
+			return "", err
+		}
+		if after == before {
+			return after, nil
+		}
+		if attempt == 4 {
+			return "", errors.New("the page kept navigating")
+		}
+	}
+}
+
+func (r *Runner) waitOnce(ctx context.Context, cfg *check.BrowserConfig, col *collector) error {
 	if cfg.WaitForSelector != "" {
 		if err := chromedp.Run(ctx, chromedp.WaitVisible(cfg.WaitForSelector, chromedp.ByQuery)); err != nil {
 			if ctx.Err() != nil {
@@ -779,6 +825,20 @@ func head[T any](s []T, n int) []T {
 		s = s[:n]
 	}
 	return append([]T(nil), s...)
+}
+
+// mainLoader returns the loader of the main frame's current document.
+// (Defined here for waitLoaded and Run.)
+func mainLoader(ctx context.Context) (cdp.LoaderID, error) {
+	var loader cdp.LoaderID
+	err := chromedp.Run(ctx, chromedp.ActionFunc(func(ctx context.Context) error {
+		tree, err := page.GetFrameTree().Do(ctx)
+		if err == nil {
+			loader = tree.Frame.LoaderID
+		}
+		return err
+	}))
+	return loader, err
 }
 
 // errNavigated means the main frame navigated while its state was read.
@@ -895,12 +955,13 @@ func firstLine(s string) string {
 func clipText(s string) string { return clip(s, maxMsgText) }
 func clipURL(s string) string  { return clip(s, maxURLLen) }
 
+// clip bounds s to n bytes of valid UTF-8. A clipped result is a copy, so
+// kept values never pin a longer, page-controlled allocation.
 func clip(s string, n int) string {
-	s = strings.ToValidUTF8(s, "�")
 	if len(s) > n {
-		s = strings.ToValidUTF8(s[:n], "")
+		return strings.Clone(strings.ToValidUTF8(s[:n], ""))
 	}
-	return s
+	return strings.ToValidUTF8(s, "\uFFFD")
 }
 
 func hostOf(raw string) string {

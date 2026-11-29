@@ -409,3 +409,27 @@ func TestRunClientSideRedirectToFailures(t *testing.T) {
 		t.Logf("%s: %q status=%d", tgt, res.Error, res.StatusCode)
 	}
 }
+
+// TestRunWaitsAgainAfterNavigation: the wait-for selector must hold on the
+// document that is read, not on one the page navigated away from.
+func TestRunWaitsAgainAfterNavigation(t *testing.T) {
+	r := testRunner(t, true)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		if r.URL.Path == "/next" {
+			time.Sleep(300 * time.Millisecond)
+			fmt.Fprint(w, `<!doctype html><title>next</title><p>no ready marker here</p>`)
+			return
+		}
+		fmt.Fprint(w, `<!doctype html><title>first</title><p id="ready">ready</p><script>setTimeout(() => location.href = "/next", 100)</script>`)
+	}))
+	defer srv.Close()
+	s := browserSpec(srv.URL + "/")
+	s.TimeoutMS = 3000
+	s.Browser.WaitForSelector = "#ready"
+	s.Browser.WaitUntil = check.WaitNetworkIdle
+	res := r.Run(context.Background(), s)
+	if res.OK || !strings.Contains(res.Error, `waiting for selector "#ready"`) {
+		t.Fatalf("passed on the previous document's readiness: ok=%v %q title=%q", res.OK, res.Error, res.Browser.Title)
+	}
+}

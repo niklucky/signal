@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 )
 
 func TestProxyGuard(t *testing.T) {
@@ -219,4 +220,15 @@ func allowOnlyIPv4Loopback(t *testing.T) {
 		return d.DialContext(ctx, network, addr)
 	}
 	t.Cleanup(func() { publicAddr, guardedDial = oldAddr, oldDial })
+}
+
+func TestClipCopies(t *testing.T) {
+	long := strings.Repeat("a", 10_000)
+	c := clip(long, 500)
+	if len(c) != 500 || unsafe.StringData(c) == unsafe.StringData(long) {
+		t.Fatal("clipped string shares the original allocation")
+	}
+	if clip("é", 1) != "" || clip("ok", 10) != "ok" {
+		t.Fatal("clip boundaries")
+	}
 }

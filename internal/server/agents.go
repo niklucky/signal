@@ -11,23 +11,48 @@ import (
 // AgentTokenPrefix makes agent tokens recognizable (e.g. by secret scanners).
 const AgentTokenPrefix = "sig_agent_"
 
+// agentsNotice carries a token shown exactly once after creation.
+type agentsNotice struct {
+	AgentToken  string // manual agent (Docker)
+	EnrollToken string // install script
+}
+
 type agentsData struct {
-	Agents   []store.Agent
-	NewToken string
-	BaseURL  string
+	Agents       []store.Agent
+	EnrollTokens []store.EnrollmentToken
+	Regions      []string
+	Notice       agentsNotice
+	BaseURL      string
+	InstallOK    bool
+	InsecureHTTP bool
 }
 
 func (s *Server) handleAgents(w http.ResponseWriter, r *http.Request) {
-	s.renderAgents(w, r, "")
+	s.renderAgents(w, r, agentsNotice{})
 }
 
-func (s *Server) renderAgents(w http.ResponseWriter, r *http.Request, token string) {
-	agents, err := s.store.ListAgents(r.Context(), sessionFrom(r.Context()).Org.ID)
+func (s *Server) renderAgents(w http.ResponseWriter, r *http.Request, notice agentsNotice) {
+	ctx := r.Context()
+	orgID := sessionFrom(ctx).Org.ID
+	agents, err := s.store.ListAgents(ctx, orgID)
 	if err != nil {
 		s.serverError(w, r, err)
 		return
 	}
-	s.render(w, r, http.StatusOK, "agents", "Agents", "agents", agentsData{Agents: agents, NewToken: token, BaseURL: s.cfg.BaseURL})
+	tokens, err := s.store.ListEnrollmentTokens(ctx, orgID)
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	regions, err := s.store.ListRegions(ctx, orgID)
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	s.render(w, r, http.StatusOK, "agents", "Agents", "agents", agentsData{
+		Agents: agents, EnrollTokens: tokens, Regions: regions, Notice: notice, BaseURL: s.cfg.BaseURL,
+		InstallOK: s.installAllowed(), InsecureHTTP: !strings.HasPrefix(s.cfg.BaseURL, "https://"),
+	})
 }
 
 func (s *Server) handleCreateAgent(w http.ResponseWriter, r *http.Request) {
@@ -56,7 +81,7 @@ func (s *Server) handleCreateAgent(w http.ResponseWriter, r *http.Request) {
 	// Rendered directly (not redirected) so the token never sits in a URL or
 	// cookie. Prevent caching of the page holding it.
 	w.Header().Set("Cache-Control", "no-store")
-	s.renderAgents(w, r, token)
+	s.renderAgents(w, r, agentsNotice{AgentToken: token})
 }
 
 func (s *Server) handleDeleteAgent(w http.ResponseWriter, r *http.Request) {

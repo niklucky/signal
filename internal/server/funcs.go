@@ -50,6 +50,19 @@ var templateFuncs = template.FuncMap{
 		return fmt.Sprintf("%.2f%%", *v)
 	},
 	"ago": ago,
+	"until": func(t time.Time) string {
+		d := time.Until(t)
+		switch {
+		case d <= 0:
+			return "expired"
+		case d < time.Hour:
+			return fmt.Sprintf("in %dm", int(d.Minutes()))
+		case d < 48*time.Hour:
+			return fmt.Sprintf("in %dh", int(d.Hours()))
+		default:
+			return fmt.Sprintf("in %dd", int(d.Hours()/24))
+		}
+	},
 	"agop": func(t *time.Time) string {
 		if t == nil {
 			return "never"

@@ -27,23 +27,30 @@ type Config struct {
 	CookieSecure bool
 	// TrustProxy uses the right-most X-Forwarded-For entry as the client IP.
 	// Enable only behind a reverse proxy that sets it.
-	TrustProxy    bool
-	RetentionDays int
-	Version       string
+	TrustProxy bool
+	// AllowHTTPInstall shows the root install command even when BaseURL is
+	// plain http. Development only: the script would be piped into a root
+	// shell without transport security.
+	AllowHTTPInstall bool
+	RetentionDays    int
+	Version          string
 }
 
 // Server serves the UI and the agent API.
 type Server struct {
-	cfg     Config
-	store   *store.Store
-	box     *secret.Box
-	pages   map[string]*template.Template
-	limiter *loginLimiter
+	cfg           Config
+	store         *store.Store
+	box           *secret.Box
+	pages         map[string]*template.Template
+	limiter       *loginLimiter
+	enrollLimiter *loginLimiter
 }
 
 // New builds a server and parses templates.
 func New(cfg Config, st *store.Store, box *secret.Box) (*Server, error) {
-	s := &Server{cfg: cfg, store: st, box: box, limiter: newLoginLimiter(10, 15*time.Minute)}
+	s := &Server{cfg: cfg, store: st, box: box,
+		limiter:       newLoginLimiter(10, 15*time.Minute),
+		enrollLimiter: newLoginLimiter(20, 15*time.Minute)}
 	if err := s.parseTemplates(); err != nil {
 		return nil, err
 	}
@@ -80,6 +87,8 @@ func (s *Server) Handler() http.Handler {
 	// Agent API: bearer-token auth, no cookies.
 	mux.HandleFunc("GET /api/agent/v1/checks", s.agentAuth(s.handleAgentChecks))
 	mux.HandleFunc("POST /api/agent/v1/results", s.agentAuth(s.handleAgentResults))
+	mux.HandleFunc("POST /api/agent/v1/enroll", s.handleEnroll)
+	mux.HandleFunc("GET /install-agent.sh", s.handleInstallScript)
 
 	// UI.
 	mux.HandleFunc("GET /login", s.handleLoginPage)
@@ -100,6 +109,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /agents", s.requireUser(s.handleAgents))
 	mux.HandleFunc("POST /agents", s.requireUser(s.handleCreateAgent))
 	mux.HandleFunc("POST /agents/{id}/delete", s.requireUser(s.handleDeleteAgent))
+	mux.HandleFunc("POST /agents/enroll-tokens", s.requireUser(s.handleCreateEnrollToken))
+	mux.HandleFunc("POST /agents/enroll-tokens/{id}/delete", s.requireUser(s.handleDeleteEnrollToken))
 
 	// Rejects cross-origin state-changing browser requests (CSRF) using
 	// Sec-Fetch-Site/Origin. Agent requests carry neither header and pass.

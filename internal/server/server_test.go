@@ -36,7 +36,7 @@ func setup(t *testing.T) *env {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := server.New(server.Config{BaseURL: "http://test", Version: "test", RetentionDays: 30}, st, box)
+	s, err := server.New(server.Config{BaseURL: "https://signal.test", Version: "test", RetentionDays: 30}, st, box)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -52,7 +52,20 @@ func (e *env) user(t *testing.T, email string) (*http.Client, store.Org) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, org, err := e.st.CreateUserWithOrg(context.Background(), email, hash, email)
+	if _, _, err := e.st.CreateUserWithOrg(context.Background(), email, hash, email); err != nil {
+		t.Fatal(err)
+	}
+	return e.loginClient(t, email)
+}
+
+// loginClient signs in an existing user.
+func (e *env) loginClient(t *testing.T, email string) (*http.Client, store.Org) {
+	t.Helper()
+	u, err := e.st.UserByEmail(context.Background(), email)
+	if err != nil {
+		t.Fatal(err)
+	}
+	org, err := e.st.DefaultOrg(context.Background(), u.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -361,3 +374,5 @@ func TestLoginRateLimit(t *testing.T) {
 		t.Fatalf("burst not limited: %d compared, %d limited", invalid, limited)
 	}
 }
+
+func itoa(n int64) string { return strconv.FormatInt(n, 10) }

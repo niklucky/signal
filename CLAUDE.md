@@ -15,3 +15,5 @@ Go monitoring service: `cmd/server` (UI + agent API), `cmd/agent` (runs checks).
 - `internal/check` is the agent wire protocol; keep JSON field names backward compatible.
 - Agents must keep the private-address dial guard on by default (SSRF protection for shared agents).
 - New migrations: add `internal/store/migrations/NNNN_name.sql`; never edit applied ones.
+- The agent installer lives at `internal/web/install-agent.sh` (embedded, served at `/install-agent.sh`). Keep it POSIX `sh` and shellcheck-clean (`docker run --rm -v "$PWD/internal/web:/mnt" koalaman/shellcheck:v0.10.0 -s sh /mnt/install-agent.sh`).
+- Agent assignment is paged and snapshot-consistent. A database trigger bumps `checks.revision` on every update; snapshots hash `id:revision` plus the encryption key fingerprint.

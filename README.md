@@ -43,6 +43,29 @@ SIGNAL_AGENT_TOKEN=sig_agent_... make run-agent
 
 Open http://127.0.0.1:8080, sign in and create a check. Agents pick up changes within 30 seconds.
 
+## Installing agents
+
+On any Linux server with systemd (Debian/Ubuntu and similar), open **Agents → Install a private agent** in the UI. It creates an enrollment token and shows a one-line command:
+
+```sh
+curl -fsSL --proto '=https' --tlsv1.2 https://signal.example.com/install-agent.sh \
+  | sudo sh -s -- --server https://signal.example.com
+```
+
+It prompts for the enrollment token, which never appears in the command line or shell history. For automation, use `--token-file`. The installer requires an `https://` server.
+
+The installer:
+- downloads the release binary and verifies its SHA-256 checksum, and its build attestation when `gh` is available;
+- creates a `signal-agent` system user;
+- enrolls with the server, keeping the credentials in `/etc/signal-agent/agent.env` (readable only by root and the agent);
+- installs a hardened systemd unit.
+
+Re-run it with `--upgrade` to update the binary, or with `--uninstall` to remove everything. For the shared pool, the operator creates tokens on the server with `signal-server agent enroll-token -region eu-central`.
+
+Enrollment tokens can be single-use or multi-use, they expire after 1 hour to 7 days, and they can be revoked. An agent exchanges one for its own permanent token at `POST /api/agent/v1/enroll`. Docker users can instead create a manual agent token (Agents page) and pass it as `SIGNAL_AGENT_TOKEN`.
+
+Releases (`v*` tags) publish `signal-agent-linux-{amd64,arm64}` and `signal-server-linux-{amd64,arm64}` with `checksums.txt` and build-provenance attestations. Verify a binary with `gh attestation verify signal-agent-linux-amd64 --repo niklucky/signal`.
+
 By default agents **refuse to connect to private, loopback and link-local addresses** (including cloud metadata at 169.254.169.254). That protects hosts running shared agents from SSRF. To monitor internal services, start a *private* agent with `SIGNAL_ALLOW_PRIVATE_TARGETS=true`.
 
 ## Configuration
@@ -84,7 +107,7 @@ See [deploy/README.md](deploy/README.md). CI builds multi-arch images to `ghcr.i
 ## Roadmap
 
 1. ~~**M1**: HTTP/API checks, assertions, single/multi agent, UI, auth.~~
-2. **M2**: ~~region selection per check, paginated check assignment~~; agent enrollment and install script (systemd), signed releases; rollups and latency-by-region charts.
+2. **M2**: ~~region selection per check, paginated check assignment, agent enrollment and install script (systemd), releases with provenance~~; rollups and latency-by-region charts.
 3. **M3**: browser checks with headless Chromium: JS errors, failed XHR/fetch, broken resources, DOM assertions, blank-page detection, Web Vitals, screenshot/HAR on failure.
 4. **M4**: invites and account management, alerting (Telegram, webhooks) with multi-region failure confirmation.
 

@@ -228,6 +228,10 @@ func TestClipCopies(t *testing.T) {
 	if len(c) != 500 || unsafe.StringData(c) == unsafe.StringData(long) {
 		t.Fatal("clipped string shares the original allocation")
 	}
+	short := long[:100] // a short slice of a larger string, e.g. a first line
+	if unsafe.StringData(clip(short, 500)) == unsafe.StringData(long) {
+		t.Fatal("short clipped string shares the original allocation")
+	}
 	if clip("é", 1) != "" || clip("ok", 10) != "ok" {
 		t.Fatal("clip boundaries")
 	}

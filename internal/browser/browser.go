@@ -679,6 +679,9 @@ func (r *Runner) Run(ctx context.Context, s *check.Spec) check.Result {
 		// conditions must hold for the document that is read.
 		var werr error
 		if readyLoader, werr = r.waitLoaded(navCtx, cfg, col); werr != nil {
+			if blocked(append(col.docURLs(), firstURL)...) {
+				return setBlocked()
+			}
 			res.Error = describeNavError(werr, navCtx, timeout)
 			return res
 		}
@@ -955,13 +958,14 @@ func firstLine(s string) string {
 func clipText(s string) string { return clip(s, maxMsgText) }
 func clipURL(s string) string  { return clip(s, maxURLLen) }
 
-// clip bounds s to n bytes of valid UTF-8. A clipped result is a copy, so
-// kept values never pin a longer, page-controlled allocation.
+// clip bounds s to n bytes of valid UTF-8. The result is always a copy:
+// s may itself be a slice of a larger page-controlled string (e.g. the
+// first line of a long message), which kept values must not pin.
 func clip(s string, n int) string {
 	if len(s) > n {
-		return strings.Clone(strings.ToValidUTF8(s[:n], ""))
+		s = strings.ToValidUTF8(s[:n], "")
 	}
-	return strings.ToValidUTF8(s, "\uFFFD")
+	return strings.Clone(strings.ToValidUTF8(s, "\uFFFD"))
 }
 
 func hostOf(raw string) string {

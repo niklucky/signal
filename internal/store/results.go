@@ -9,6 +9,11 @@ import (
 	"github.com/niklucky/signal/internal/check"
 )
 
+// LateResultAge is how old a result must be to fall outside the recent
+// rollup window (which re-rolls the last two hours every few minutes);
+// older results mark their hour dirty instead.
+const LateResultAge = 90 * time.Minute
+
 // InsertResults stores results reported by an agent and returns how many
 // were stored. Each insert selects from checks with the agent's org filter,
 // so results for checks the agent may not run (or that were just deleted)
@@ -18,6 +23,7 @@ func (s *Store) InsertResults(ctx context.Context, a Agent, results []check.Resu
 		return 0, nil
 	}
 	batch := &pgx.Batch{}
+	lateBefore := time.Now().Add(-LateResultAge)
 	for _, r := range results {
 		var assertions []byte
 		if len(r.Assertions) > 0 {
@@ -30,27 +36,40 @@ func (s *Store) InsertResults(ctx context.Context, a Agent, results []check.Resu
 		if r.RunID != "" {
 			runID = &r.RunID
 		}
-		batch.Queue(`INSERT INTO results
-			(check_id, agent_id, started_at, ok, status_code, error, total_ms, dns_ms, connect_ms, tls_ms, ttfb_ms, body_size, tls_expires_at, assertions, run_id)
+		// One statement per result: the dirty mark is written only for a row
+		// that was actually stored, and upserting it locks an existing mark
+		// until this transaction commits, so the rollup worker (SKIP LOCKED)
+		// cannot consume it before the new row is visible.
+		batch.Queue(`WITH ins AS (
+			INSERT INTO results
+				(check_id, agent_id, started_at, ok, status_code, error, total_ms, dns_ms, connect_ms, tls_ms, ttfb_ms, body_size, tls_expires_at, assertions, run_id)
 			SELECT c.id, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15
 			FROM checks c WHERE c.id = $1 AND ($16::bigint IS NULL OR c.org_id = $16)
 			  AND (cardinality(c.regions) = 0 OR $17::text = ANY (c.regions))
+			  AND $3 >= `+prunedBeforeSQL+` -- hours already pruned keep their archived rollups
 			FOR KEY SHARE OF c -- skip checks being deleted instead of failing the FK and the batch
-			ON CONFLICT (agent_id, run_id) DO NOTHING`,
+			ON CONFLICT (agent_id, run_id) DO NOTHING
+			RETURNING check_id, agent_id, started_at
+		), dirty AS (
+			INSERT INTO rollup_dirty (check_id, agent_id, hour)
+			SELECT check_id, agent_id, `+hourExpr("started_at")+` FROM ins WHERE started_at < $18
+			ON CONFLICT (check_id, agent_id, hour) DO UPDATE SET hour = EXCLUDED.hour
+		)
+		SELECT count(*) FROM ins`,
 			r.CheckID, a.ID, r.StartedAt, r.OK, r.StatusCode, r.Error,
 			r.Timings.TotalMS, r.Timings.DNSMS, r.Timings.ConnectMS, r.Timings.TLSMS, r.Timings.TTFBMS,
-			r.BodySize, r.TLSExpiresAt, assertions, runID, a.OrgID, a.Region)
+			r.BodySize, r.TLSExpiresAt, assertions, runID, a.OrgID, a.Region, lateBefore)
 	}
 	stored := 0
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		br := tx.SendBatch(ctx, batch)
-		for range batch.Len() {
-			tag, err := br.Exec()
-			if err != nil {
+		for range results {
+			var n int
+			if err := br.QueryRow().Scan(&n); err != nil {
 				br.Close()
 				return err
 			}
-			stored += int(tag.RowsAffected())
+			stored += n
 		}
 		return br.Close()
 	})
@@ -116,6 +135,7 @@ type SeriesBucket struct {
 	AgentID  int64
 	Bucket   int64    // unix seconds, start of bucket
 	AvgMS    *float64 // mean total time of successful runs; nil if none
+	OKRuns   int      // successful runs behind AvgMS (for weighted merging)
 	Failures int
 }
 
@@ -126,6 +146,7 @@ func (s *Store) Series(ctx context.Context, orgID, checkID int64, since time.Tim
 		SELECT r.agent_id,
 		       (floor(extract(epoch FROM r.started_at) / $4) * $4)::bigint AS bucket,
 		       avg(r.total_ms) FILTER (WHERE r.ok),
+		       count(*) FILTER (WHERE r.ok),
 		       count(*) FILTER (WHERE NOT r.ok)
 		FROM results r JOIN checks c ON c.id = r.check_id
 		WHERE r.check_id = $1 AND c.org_id = $2 AND r.started_at > $3
@@ -134,15 +155,19 @@ func (s *Store) Series(ctx context.Context, orgID, checkID int64, since time.Tim
 	if err != nil {
 		return nil, err
 	}
+	return scanBuckets(rows)
+}
+
+func scanBuckets(rows pgx.Rows) ([]SeriesBucket, error) {
 	defer rows.Close()
 	var out []SeriesBucket
 	for rows.Next() {
 		var b SeriesBucket
-		var fails int64
-		if err := rows.Scan(&b.AgentID, &b.Bucket, &b.AvgMS, &fails); err != nil {
+		var ok, fails int64
+		if err := rows.Scan(&b.AgentID, &b.Bucket, &b.AvgMS, &ok, &fails); err != nil {
 			return nil, err
 		}
-		b.Failures = int(fails)
+		b.OKRuns, b.Failures = int(ok), int(fails)
 		out = append(out, b)
 	}
 	return out, rows.Err()
@@ -163,6 +188,8 @@ type AgentStats struct {
 	AvgTTFBms   float64
 	LastOK      bool
 	LastAt      time.Time
+	// HasLast is false when no raw result remains to report a status.
+	HasLast bool
 }
 
 // CheckStats returns per-agent statistics for a check since a time.
@@ -195,6 +222,7 @@ func (s *Store) CheckStats(ctx context.Context, orgID, checkID int64, since time
 			&st.AvgDNSms, &st.AvgConnms, &st.AvgTLSms, &st.AvgTTFBms, &st.LastOK, &st.LastAt); err != nil {
 			return nil, err
 		}
+		st.HasLast = true
 		out = append(out, st)
 	}
 	return out, rows.Err()

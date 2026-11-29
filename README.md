@@ -20,6 +20,7 @@ Small, self-hostable uptime and API monitoring with distributed agents.
 - `cmd/server`: control plane (web UI, agent API, retention jobs, admin CLI).
 - `cmd/agent`: polls `GET /api/agent/v1/checks` every 30s, runs checks on their own schedule with jitter, and posts results in batches to `POST /api/agent/v1/results`. Results are buffered in memory (bounded) while the server is unreachable.
   - The check list is paged and tied to a snapshot of the agent's whole assignment. If the assignment changes mid-fetch the server answers `409` and the agent starts over. The agent only switches to a new set of checks once it has every page, and an unchanged assignment costs a single `304`.
+- **Rollups**: results are rolled up hourly per check and agent (kept 400 days by default). Charts up to 24h use raw results; 7d/30d/90d use rollups. The check page compares regions, breaking mean latency into DNS, connect, TLS, server time and transfer.
 - **Regions**: every agent has a region label (e.g. `eu-central`). A check runs from all available agents by default, or only from the regions selected on the check form.
 - `internal/check`: check spec, runner and assertions. The agent runs checks with this package and the server validates them with it.
 
@@ -80,7 +81,8 @@ Server:
 | `SIGNAL_BASE_URL` | `http://localhost:8080` | public URL |
 | `SIGNAL_COOKIE_SECURE` | `true` | set `false` only for plain-HTTP local dev |
 | `SIGNAL_TRUST_PROXY` | `false` | use `X-Forwarded-For` (behind a reverse proxy) |
-| `SIGNAL_RETENTION_DAYS` | `30` | |
+| `SIGNAL_RETENTION_DAYS` | `30` | raw results |
+| `SIGNAL_ROLLUP_RETENTION_DAYS` | `400` | hourly rollups (charts beyond 24h) |
 | `SIGNAL_LOG_LEVEL` | `info` | |
 
 Agent:
@@ -107,7 +109,7 @@ See [deploy/README.md](deploy/README.md). CI builds multi-arch images to `ghcr.i
 ## Roadmap
 
 1. ~~**M1**: HTTP/API checks, assertions, single/multi agent, UI, auth.~~
-2. **M2**: ~~region selection per check, paginated check assignment, agent enrollment and install script (systemd), releases with provenance~~; rollups and latency-by-region charts.
+2. ~~**M2**: region selection per check, paginated check assignment, agent enrollment and install script (systemd), releases with provenance, hourly rollups and latency-by-region charts.~~
 3. **M3**: browser checks with headless Chromium: JS errors, failed XHR/fetch, broken resources, DOM assertions, blank-page detection, Web Vitals, screenshot/HAR on failure.
 4. **M4**: invites and account management, alerting (Telegram, webhooks) with multi-region failure confirmation.
 

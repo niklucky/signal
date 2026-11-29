@@ -3,6 +3,7 @@ package check
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -38,6 +39,9 @@ type RunOptions struct {
 	AllowPrivate bool
 	UserAgent    string
 	MaxBody      int64
+	// RootCAs overrides the system roots (tests, private CAs). Nil uses the
+	// system pool.
+	RootCAs *x509.CertPool
 }
 
 // Run executes a spec and returns its result. It never panics on bad input;
@@ -81,15 +85,16 @@ func runHTTP(ctx context.Context, s *Spec, opts RunOptions) Result {
 	if !opts.AllowPrivate {
 		dialer.Control = publicOnlyControl
 	}
+	var t phaseTimer
 	transport := &http.Transport{
 		Proxy:                  nil, // never route through an env proxy: the guard must see the real target
-		DialContext:            dialer.DialContext,
+		DialContext:            t.dial(dialer.DialContext),
 		TLSHandshakeTimeout:    timeout,
 		ResponseHeaderTimeout:  timeout,
 		DisableKeepAlives:      true, // fresh connection each run so timings include DNS/TCP/TLS
 		ForceAttemptHTTP2:      true,
 		MaxResponseHeaderBytes: 1 << 20,
-		TLSClientConfig:        &tls.Config{MinVersion: tls.VersionTLS12},
+		TLSClientConfig:        &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: opts.RootCAs},
 	}
 	defer transport.CloseIdleConnections()
 	client := &http.Client{
@@ -118,7 +123,6 @@ func runHTTP(ctx context.Context, s *Spec, opts RunOptions) Result {
 		},
 	}
 
-	var t phaseTimer
 	req = req.WithContext(httptrace.WithClientTrace(ctx, t.trace()))
 
 	start := time.Now()
@@ -231,37 +235,63 @@ func isTimeout(err error) bool {
 	return errors.As(err, &ne) && ne.Timeout()
 }
 
-// phaseTimer records request phase boundaries via httptrace. With redirects,
-// the last hop's phases win; TTFB and total are measured from the start.
-// Hooks may fire from concurrent dial goroutines (Happy Eyeballs), hence the
-// mutex.
+// phaseTimer records request phases via httptrace. With redirects, DNS,
+// connect and TLS are summed over all hops and TTFB is the last hop's first
+// byte measured from the start, so phases stay within TTFB and the total.
+// Hooks may fire from concurrent dial goroutines (Happy Eyeballs): only
+// successful connects count, hence the mutex.
 type phaseTimer struct {
-	mu                  sync.Mutex
-	start               time.Time
-	dnsStart, dnsDone   time.Time
-	connStart, connDone time.Time
-	tlsStart, tlsDone   time.Time
-	firstByte           time.Time
-}
-
-func (t *phaseTimer) mark(dst *time.Time, onlyFirst bool) {
-	now := time.Now()
-	t.mu.Lock()
-	if !onlyFirst || dst.IsZero() {
-		*dst = now
-	}
-	t.mu.Unlock()
+	mu                      sync.Mutex
+	start                   time.Time
+	dnsStart                time.Time
+	tlsStart, firstByte     time.Time
+	dnsSum, connSum, tlsSum time.Duration
 }
 
 func (t *phaseTimer) trace() *httptrace.ClientTrace {
+	now := time.Now
 	return &httptrace.ClientTrace{
-		DNSStart:             func(httptrace.DNSStartInfo) { t.mark(&t.dnsStart, false) },
-		DNSDone:              func(httptrace.DNSDoneInfo) { t.mark(&t.dnsDone, false) },
-		ConnectStart:         func(string, string) { t.mark(&t.connStart, false) },
-		ConnectDone:          func(string, string, error) { t.mark(&t.connDone, false) },
-		TLSHandshakeStart:    func() { t.mark(&t.tlsStart, false) },
-		TLSHandshakeDone:     func(tls.ConnectionState, error) { t.mark(&t.tlsDone, false) },
-		GotFirstResponseByte: func() { t.mark(&t.firstByte, true) },
+		DNSStart: func(httptrace.DNSStartInfo) { t.mu.Lock(); t.dnsStart = now(); t.mu.Unlock() },
+		DNSDone: func(httptrace.DNSDoneInfo) {
+			t.mu.Lock()
+			if !t.dnsStart.IsZero() {
+				t.dnsSum += now().Sub(t.dnsStart)
+			}
+			t.mu.Unlock()
+		},
+		// Happy Eyeballs may race several dials: the dial phase runs from
+		// the first attempt to the winning connection.
+
+		TLSHandshakeStart: func() { t.mu.Lock(); t.tlsStart = now(); t.mu.Unlock() },
+		TLSHandshakeDone: func(_ tls.ConnectionState, err error) {
+			t.mu.Lock()
+			if err == nil && !t.tlsStart.IsZero() {
+				t.tlsSum += now().Sub(t.tlsStart)
+			}
+			t.mu.Unlock()
+		},
+		GotFirstResponseByte: func() { t.mu.Lock(); t.firstByte = now(); t.mu.Unlock() },
+	}
+}
+
+// dial wraps a DialContext so that connect time is measured per dial call:
+// from the call to the winning connection, minus the DNS time inside it.
+// Scoping it to the call means late Happy Eyeballs callbacks from a losing
+// attempt cannot leak into another hop.
+func (t *phaseTimer) dial(d func(ctx context.Context, network, addr string) (net.Conn, error)) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		t.mu.Lock()
+		dnsBefore := t.dnsSum
+		t.mu.Unlock()
+		start := time.Now()
+		conn, err := d(ctx, network, addr)
+		if err == nil {
+			elapsed := time.Since(start)
+			t.mu.Lock()
+			t.connSum += max(0, elapsed-(t.dnsSum-dnsBefore))
+			t.mu.Unlock()
+		}
+		return conn, err
 	}
 }
 
@@ -269,9 +299,9 @@ func (t *phaseTimer) timings(total time.Duration) Timings {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return Timings{
-		DNSMS:     span(t.dnsStart, t.dnsDone),
-		ConnectMS: span(t.connStart, t.connDone),
-		TLSMS:     span(t.tlsStart, t.tlsDone),
+		DNSMS:     ms(t.dnsSum),
+		ConnectMS: ms(t.connSum),
+		TLSMS:     ms(t.tlsSum),
 		TTFBMS:    span(t.start, t.firstByte),
 		TotalMS:   ms(total),
 	}

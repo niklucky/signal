@@ -233,7 +233,8 @@ func (s *Server) handleAgentResults(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		// Drop results with implausible timestamps (clock skew, replay).
-		if res.StartedAt.After(now.Add(5*time.Minute)) || res.StartedAt.Before(now.Add(-7*24*time.Hour)) {
+		// (older than the retained raw window could never be rolled up)
+		if res.StartedAt.After(now.Add(5*time.Minute)) || res.StartedAt.Before(now.Add(-s.maxResultAge())) {
 			continue
 		}
 		if !plausibleNumbers(&res) {

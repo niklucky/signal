@@ -54,3 +54,13 @@ func Exec(t *testing.T, sql string, args ...any) {
 		t.Fatal(err)
 	}
 }
+
+// Name returns the test database name.
+func Name(t *testing.T) string {
+	t.Helper()
+	cfg, err := pgx.ParseConfig(os.Getenv("SIGNAL_TEST_DATABASE_URL"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cfg.Database
+}

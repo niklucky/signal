@@ -33,7 +33,9 @@ type Config struct {
 	// shell without transport security.
 	AllowHTTPInstall bool
 	RetentionDays    int
-	Version          string
+	// RollupRetentionDays keeps hourly rollups (used for long chart ranges).
+	RollupRetentionDays int
+	Version             string
 }
 
 // Server serves the UI and the agent API.

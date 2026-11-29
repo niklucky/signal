@@ -55,7 +55,8 @@ Environment:
   SIGNAL_TRUST_PROXY     use X-Forwarded-For for client IP (default false)
   SIGNAL_ALLOW_HTTP_INSTALL  show the agent install command on a plain-http
                          SIGNAL_BASE_URL (development only; default false)
-  SIGNAL_RETENTION_DAYS  days of results to keep (default 30)
+  SIGNAL_RETENTION_DAYS  days of raw results to keep (default 30)
+  SIGNAL_ROLLUP_RETENTION_DAYS  days of hourly rollups to keep (default 400)
   SIGNAL_LOG_LEVEL       debug, info, warn, error (default info)
 `
 
@@ -144,13 +145,18 @@ func serve(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("SIGNAL_RETENTION_DAYS: %w", err)
 	}
+	rollupRetention, err := strconv.Atoi(env("SIGNAL_ROLLUP_RETENTION_DAYS", "400"))
+	if err != nil {
+		return fmt.Errorf("SIGNAL_ROLLUP_RETENTION_DAYS: %w", err)
+	}
 	cfg := server.Config{
-		BaseURL:          strings.TrimRight(env("SIGNAL_BASE_URL", "http://localhost:8080"), "/"),
-		CookieSecure:     envBool("SIGNAL_COOKIE_SECURE", true),
-		TrustProxy:       envBool("SIGNAL_TRUST_PROXY", false),
-		AllowHTTPInstall: envBool("SIGNAL_ALLOW_HTTP_INSTALL", false),
-		RetentionDays:    retention,
-		Version:          version,
+		BaseURL:             strings.TrimRight(env("SIGNAL_BASE_URL", "http://localhost:8080"), "/"),
+		CookieSecure:        envBool("SIGNAL_COOKIE_SECURE", true),
+		TrustProxy:          envBool("SIGNAL_TRUST_PROXY", false),
+		AllowHTTPInstall:    envBool("SIGNAL_ALLOW_HTTP_INSTALL", false),
+		RetentionDays:       retention,
+		RollupRetentionDays: rollupRetention,
+		Version:             version,
 	}
 	return withStore(ctx, func(st *store.Store) error {
 		srv, err := server.New(cfg, st, box)

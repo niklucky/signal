@@ -2,6 +2,7 @@ package check
 
 import (
 	"context"
+	"crypto/x509"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -347,5 +348,32 @@ func TestDrainExactlyAtCap(t *testing.T) {
 	res := Run(context.Background(), s, opts)
 	if !res.OK || res.BodySize != keep+maxDrain {
 		t.Fatalf("complete response at the cap should pass: ok=%v size=%d err=%q", res.OK, res.BodySize, res.Error)
+	}
+}
+
+// TestRedirectPhasesConsistent: with redirects, summed phases never exceed
+// TTFB, and TTFB never exceeds the total.
+func TestRedirectPhasesConsistent(t *testing.T) {
+	final := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(20 * time.Millisecond)
+		w.Write([]byte("ok"))
+	}))
+	defer final.Close()
+	first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, final.URL, http.StatusFound)
+	}))
+	defer first.Close()
+	s := spec(first.URL)
+	s.HTTP.FollowRedirects = true
+	opts := allowLocal
+	opts.RootCAs = x509.NewCertPool()
+	opts.RootCAs.AddCert(final.Certificate())
+	res := Run(context.Background(), s, opts)
+	tm := res.Timings
+	if tm.TLSMS <= 0 || tm.ConnectMS <= 0 {
+		t.Fatalf("expected connect and TLS phases: %+v", tm)
+	}
+	if phases := tm.DNSMS + tm.ConnectMS + tm.TLSMS; phases > tm.TTFBMS+0.5 || tm.TTFBMS > tm.TotalMS+0.5 {
+		t.Fatalf("inconsistent phases: %+v", tm)
 	}
 }

@@ -308,9 +308,38 @@ func TestEndToEnd(t *testing.T) {
 	if code != 200 || !strings.Contains(page, "alice-1") {
 		t.Fatalf("detail page missing agent stats (%d)", code)
 	}
-	_, series := get(t, alice, e.srv.URL+"/checks/"+strconv.FormatInt(checkID, 10)+"/series.json?range=1h")
+	_, series := get(t, alice, e.srv.URL+"/checks/"+strconv.FormatInt(checkID, 10)+"/series.json?range=1h&group=agent")
 	if !strings.Contains(series, `"label":"alice-1 (eu)"`) {
 		t.Fatalf("unexpected series: %s", series)
+	}
+	_, series = get(t, alice, e.srv.URL+"/checks/"+strconv.FormatInt(checkID, 10)+"/series.json?range=1h")
+	if !strings.Contains(series, `"label":"eu"`) {
+		t.Fatalf("series should group by region by default: %s", series)
+	}
+	// Long ranges come from hourly rollups.
+	if _, err := e.st.RollupWindow(ctx, time.Now().Add(-2*time.Hour), time.Now(), time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	// Before the backfill has covered history, long ranges use raw results.
+	if _, page = get(t, alice, e.srv.URL+"/checks/"+strconv.FormatInt(checkID, 10)+"?range=7d"); strings.Contains(page, "hourly rollups") {
+		t.Fatal("long range served from rollups before the backfill completed")
+	}
+	for {
+		more, err := e.st.BackfillStep(ctx, 24*time.Hour, time.Time{}, store.HourStart(time.Now().Add(-2*time.Hour)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !more {
+			break
+		}
+	}
+	code, page = get(t, alice, e.srv.URL+"/checks/"+strconv.FormatInt(checkID, 10)+"?range=7d")
+	if code != 200 || !strings.Contains(page, "hourly rollups") || !strings.Contains(page, `class="phases"`) {
+		t.Fatalf("7d detail page should use rollups and show region phases (%d)", code)
+	}
+	_, series = get(t, alice, e.srv.URL+"/checks/"+strconv.FormatInt(checkID, 10)+"/series.json?range=7d")
+	if !strings.Contains(series, `"label":"eu"`) {
+		t.Fatalf("rollup series: %s", series)
 	}
 
 	// Bob cannot delete alice's agent; the shared pool is not deletable from the UI.

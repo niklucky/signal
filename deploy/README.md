@@ -23,14 +23,35 @@ Back up `SIGNAL_SECRET_KEY` somewhere safe. Without it, stored secret headers ca
 
 ## GitHub Actions deploys
 
-`.github/workflows/deploy.yml` SSHes into the host and runs `docker compose pull && up -d` with the chosen image tag. Configure it under **Settings → Environments → production**:
+`.github/workflows/deploy.yml` deploys every merge to `main`: once the Images workflow has published `sha-<commit>` images, it SSHes into the host with a deploy-only key. The key's forced command is `deploy.sh`, so it can only deploy an image tag. The script:
 
-- Required reviewers (so a deploy needs approval).
-- Deployment branches: **Selected branches → `main`** only. Otherwise a run of the workflow file from an unreviewed branch could get the SSH key once approved. The workflow also refuses non-`main` refs.
-- Secrets: `DEPLOY_SSH_KEY` (a key that only the `deploy` user accepts) and `DEPLOY_KNOWN_HOSTS` (`ssh-keyscan -t ed25519 your.host`).
+- pulls the Signal images (`server`, `agent`) for the tag; a missing image changes nothing;
+- records the tag as `SIGNAL_TAG` in `.env` and runs `docker compose up -d`;
+- waits for `https://$SIGNAL_DOMAIN/healthz` to pass three times in a row and for no Signal container to restart;
+- otherwise rolls back to the previous tag and fails the run.
+
+Rollback restores images only, not the database, so migrations must stay compatible with the previous release. To roll back by hand, run the workflow (**Actions → Deploy → Run workflow**) with an older `sha-xxxxxxx` tag, or run `/opt/signal/deploy.sh sha-xxxxxxx` on the host.
+
+Set it up once:
+
+```sh
+# On the host (as root): install the script outside the deploy user's reach.
+install -o root -g root -m 755 deploy.sh /opt/signal/deploy.sh
+
+# Locally: a key that may only run the script.
+ssh-keygen -t ed25519 -N '' -C signal-deploy -f signal_deploy
+# Append to ~deploy/.ssh/authorized_keys on the host:
+#   restrict,command="/opt/signal/deploy.sh" <contents of signal_deploy.pub>
+```
+
+Under **Settings → Environments → production**:
+
+- Deployment branches: **Selected branches → `main`** only. Otherwise a run of the workflow file from an unreviewed branch could get the SSH key. The workflow also refuses non-`main` refs.
+- Secrets: `DEPLOY_SSH_KEY` (the private `signal_deploy` key; delete the local copy afterwards) and `DEPLOY_KNOWN_HOSTS` (`ssh-keyscan -t ed25519 your.host`).
 - Variables: `DEPLOY_HOST`, `DEPLOY_USER`.
+- Optionally required reviewers, so that every deploy waits for approval.
 
-Application secrets stay in `/opt/signal/.env` on the host and never pass through GitHub. Workflows never run with secrets on pull requests from forks: CI uses `pull_request` (not `pull_request_target`), and deploys only run from the protected environment.
+Application secrets stay in `/opt/signal/.env` on the host and never pass through GitHub. Workflows never run with secrets on pull requests from forks: CI uses `pull_request` (not `pull_request_target`), and deploys only run from the protected environment. Actions logs of a public repository are public, so `deploy.sh` prints no container logs.
 
 ## Releases
 

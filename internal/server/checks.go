@@ -91,6 +91,21 @@ type checkForm struct {
 	// Browser checks.
 	WaitUntil       string
 	WaitForSelector string
+	// Alerts.
+	AlertChannels  []int64
+	AlertFailures  int
+	AlertLocations int
+}
+
+// alertRule returns the form's alert rule for a check.
+func (f checkForm) alertRule(checkID int64) store.AlertRule {
+	return store.AlertRule{CheckID: checkID, ChannelIDs: f.AlertChannels, Failures: f.AlertFailures, Locations: f.AlertLocations}
+}
+
+// withRule fills the form's alert fields from a rule.
+func (f checkForm) withRule(r store.AlertRule) checkForm {
+	f.AlertChannels, f.AlertFailures, f.AlertLocations = r.ChannelIDs, r.Failures, r.Locations
+	return f
 }
 
 // regionOption is a checkbox on the check form.
@@ -109,6 +124,7 @@ type formPage struct {
 	SourceOpsJSON  string
 	// NoBrowserAgents warns that no agent can run browser checks yet.
 	NoBrowserAgents bool
+	Channels        []store.Channel
 	MinInterval     int
 	MinTimeout      int
 	MaxTimeout      int
@@ -151,7 +167,12 @@ func (s *Server) renderForm(w http.ResponseWriter, r *http.Request, status int, 
 		s.serverError(w, r, err)
 		return
 	}
-	page := formPage{
+	channels, err := s.store.ListChannels(r.Context(), orgID)
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	page := formPage{Channels: channels,
 		Form: f, RegionOptions: regionOptions(available, f.Regions),
 		Methods: check.Methods(), WaitConditions: check.WaitConditions(), SourceOpsJSON: sourceOpsJSON[f.Type],
 		MinInterval: check.MinIntervalSeconds, MinTimeout: check.MinTimeoutMS, MaxTimeout: check.MaxTimeoutMS,
@@ -352,6 +373,27 @@ func (s *Server) parseCheckForm(r *http.Request, existing *store.Check) (checkFo
 		f.Assertions = append(f.Assertions, a)
 	}
 
+	def := store.DefaultAlertRule(0)
+	f.AlertFailures, f.AlertLocations = def.Failures, def.Locations
+	if v := pf.Get("alert_failures"); v != "" {
+		if f.AlertFailures, err = strconv.Atoi(v); err != nil || f.AlertFailures < 1 || f.AlertFailures > 10 {
+			problems = append(problems, "alert after 1 to 10 failed runs in a row")
+		}
+	}
+	if v := pf.Get("alert_locations"); v != "" {
+		if f.AlertLocations, err = strconv.Atoi(v); err != nil || f.AlertLocations < 1 || f.AlertLocations > 50 {
+			problems = append(problems, "alert when 1 to 50 locations fail")
+		}
+	}
+	for _, raw := range pf["alert_channel"] {
+		if id, err := strconv.ParseInt(raw, 10, 64); err == nil && id > 0 && !slices.Contains(f.AlertChannels, id) {
+			f.AlertChannels = append(f.AlertChannels, id)
+		}
+	}
+	if len(f.AlertChannels) > store.MaxChannels {
+		problems = append(problems, "too many alert channels")
+	}
+
 	c := store.Check{
 		ID: f.ID, Name: f.Name, Type: f.Type, Enabled: f.Enabled, Regions: f.Regions,
 		IntervalSeconds: f.IntervalSeconds, TimeoutMS: f.TimeoutMS,
@@ -415,6 +457,16 @@ func at(s []string, i int) string {
 // --- create / edit ----------------------------------------------------------
 
 func (s *Server) handleNewCheck(w http.ResponseWriter, r *http.Request) {
+	// New checks alert every channel of the org by default.
+	channels, err := s.store.ListChannels(r.Context(), sessionFrom(r.Context()).Org.ID)
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	rule := store.DefaultAlertRule(0)
+	for _, ch := range channels {
+		rule.ChannelIDs = append(rule.ChannelIDs, ch.ID)
+	}
 	if r.URL.Query().Get("type") == check.TypeBrowser {
 		s.renderForm(w, r, http.StatusOK, checkForm{
 			Type: check.TypeBrowser, IntervalSeconds: 300, TimeoutMS: 30_000, Enabled: true,
@@ -422,13 +474,13 @@ func (s *Server) handleNewCheck(w http.ResponseWriter, r *http.Request) {
 				{Source: check.SourcePage, Op: check.OpNotBlank},
 				{Source: check.SourceJSErrors, Op: check.OpEq, Value: "0"},
 			},
-		})
+		}.withRule(rule))
 		return
 	}
 	s.renderForm(w, r, http.StatusOK, checkForm{
 		Type: check.TypeHTTP, Method: http.MethodGet, IntervalSeconds: 60, TimeoutMS: 10_000, FollowRedirects: true, Enabled: true,
 		Assertions: []check.Assertion{{Source: check.SourceStatusCode, Op: check.OpIn, Value: "200-299"}},
-	})
+	}.withRule(rule))
 }
 
 func (s *Server) handleCreateCheck(w http.ResponseWriter, r *http.Request) {
@@ -448,6 +500,10 @@ func (s *Server) handleCreateCheck(w http.ResponseWriter, r *http.Request) {
 		s.serverError(w, r, err)
 		return
 	}
+	if err := s.store.SetAlertRule(r.Context(), sess.Org.ID, f.alertRule(created.ID)); err != nil {
+		s.serverError(w, r, err)
+		return
+	}
 	s.setFlash(w, "Check created. Agents will pick it up within about 30 seconds.")
 	http.Redirect(w, r, "/checks/"+strconv.FormatInt(created.ID, 10), http.StatusSeeOther)
 }
@@ -458,12 +514,18 @@ func (s *Server) handleEditCheck(w http.ResponseWriter, r *http.Request) {
 		s.notFound(w, r)
 		return
 	}
-	c, err := s.store.GetCheck(r.Context(), sessionFrom(r.Context()).Org.ID, id)
+	orgID := sessionFrom(r.Context()).Org.ID
+	c, err := s.store.GetCheck(r.Context(), orgID, id)
 	if err != nil {
 		s.storeErr(w, r, err)
 		return
 	}
-	s.renderForm(w, r, http.StatusOK, formFromCheck(c))
+	rule, err := s.store.GetAlertRule(r.Context(), orgID, id)
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	s.renderForm(w, r, http.StatusOK, formFromCheck(c).withRule(rule))
 }
 
 func (s *Server) handleUpdateCheck(w http.ResponseWriter, r *http.Request) {
@@ -489,6 +551,10 @@ func (s *Server) handleUpdateCheck(w http.ResponseWriter, r *http.Request) {
 	}
 	c.OrgID = sess.Org.ID
 	if err := s.store.UpdateCheck(r.Context(), c); err != nil {
+		s.storeErr(w, r, err)
+		return
+	}
+	if err := s.store.SetAlertRule(r.Context(), sess.Org.ID, f.alertRule(c.ID)); err != nil {
 		s.storeErr(w, r, err)
 		return
 	}
@@ -567,6 +633,7 @@ type detailData struct {
 	Stats        []store.AgentStats
 	Results      []store.StoredResult
 	TLSExpiresAt *time.Time
+	Incidents    []store.Incident
 	// Browser checks: the newest result with page details, and whether
 	// any agent can run browser checks at all.
 	LatestBrowser   *store.StoredResult
@@ -634,6 +701,10 @@ func (s *Server) handleCheckDetail(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		d.NoBrowserAgents = !browserCapable(agents)
+	}
+	if d.Incidents, err = s.store.ListIncidents(ctx, orgID, id, 10); err != nil {
+		s.serverError(w, r, err)
+		return
 	}
 	d.Status = detailStatus(c, results)
 	s.render(w, r, http.StatusOK, "check_detail", c.Name, "checks", d)

@@ -39,6 +39,10 @@
 </article>
 {{end}}
 
+{{range .Data.Incidents}}{{if not .ResolvedAt}}
+<p class="notice error-notice"><strong>Down since {{datetime .OpenedAt}}</strong> ({{duration .OpenedAt .ResolvedAt}}) · failing from {{join .Locations ", "}}{{with .Cause}} · {{.}}{{end}}</p>
+{{end}}{{end}}
+
 <nav class="ranges">
   {{range .Data.Ranges}}<a href="?range={{.}}&group={{$.Data.Group}}"{{if eq . $.Data.Range}} aria-current="page"{{end}}>{{.}}</a>{{end}}
 </nav>
@@ -102,6 +106,26 @@
   {{else}}<p class="muted">No results in this period yet.</p>{{end}}
   {{with .Data.TLSExpiresAt}}<p class="small {{if lt (daysUntil .) 14}}error{{else}}muted{{end}}">TLS certificate expires {{date .}} ({{daysUntil .}} days).</p>{{end}}
 </article>
+
+{{if .Data.Incidents}}
+<article>
+  <header><strong>Incidents</strong></header>
+  <table class="striped">
+    <thead><tr><th>Status</th><th>Started</th><th>Duration</th><th>Locations</th><th>Cause</th></tr></thead>
+    <tbody>
+    {{range .Data.Incidents}}
+    <tr>
+      <td>{{if .ResolvedAt}}<span class="badge up">resolved</span>{{else}}<span class="badge down">open</span>{{end}}</td>
+      <td class="small" title="{{datetime .OpenedAt}}">{{ago .OpenedAt}}</td>
+      <td class="small">{{duration .OpenedAt .ResolvedAt}}</td>
+      <td class="small">{{join .Locations ", "}}</td>
+      <td class="small">{{.Cause}}</td>
+    </tr>
+    {{end}}
+    </tbody>
+  </table>
+</article>
+{{end}}
 
 <article>
   <header><strong>Recent runs</strong></header>

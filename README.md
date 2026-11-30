@@ -4,11 +4,12 @@ Small, self-hostable uptime and API monitoring with distributed agents.
 
 - **API checks**: custom method, headers (secret ones encrypted at rest), body, timeouts and assertions on status code, response time, headers, body, [gjson](https://github.com/tidwall/gjson/blob/master/SYNTAX.md) JSON paths and JSON Schema.
 - **Browser checks**: load a page in headless Chromium and catch pages that respond but are broken: JS errors, console errors, failed XHR/fetch and subresources, blank pages, missing elements (CSS selectors), and slow Web Vitals (LCP, FCP, CLS).
+- **Alerts**: Telegram (your own bot) and signed webhooks. A check is down only when it fails several runs in a row in enough locations, so one flaky agent does not page you; you get one message when it goes down and one when it recovers.
 - **Agents in any region**: a single static binary that only makes outbound HTTPS requests. Each run records DNS, connect, TLS, TTFB and total time.
 - **Multi-account**: every check belongs to an org. Shared agents run checks for everyone. Private agents run only their owner's checks.
 - **Small footprint**: Go and Postgres. A server-rendered UI with htmx and uPlot, embedded in the binary.
 
-> Status: early (milestone 3). Alerting is next. See [Roadmap](#roadmap).
+> Status: early (milestone 4). Invites and account management are next. See [Roadmap](#roadmap).
 
 ## Architecture
 
@@ -81,6 +82,15 @@ Each run starts a fresh browser with a throwaway profile (no shared cookies or c
 
 By default agents **refuse to connect to private, loopback and link-local addresses** (including cloud metadata at 169.254.169.254). That protects hosts running shared agents from SSRF. To monitor internal services, start a *private* agent with `SIGNAL_ALLOW_PRIVATE_TARGETS=true`.
 
+## Alerts
+
+Add channels under **Alerts**, then choose them per check (new checks use all of the org's channels).
+
+- **Telegram:** create a bot with [@BotFather](https://t.me/BotFather), paste its token (verified, then stored encrypted), send the bot a message or add it to a group, and pick the chat with **Find chats**.
+- **Webhook:** Signal POSTs JSON (`event` is `opened`, `resolved` or `test`, plus the check, incident, failing locations and cause). With a signing secret, verify `X-Signal-Signature: sha256=<hex HMAC-SHA256(secret, X-Signal-Timestamp + "." + body)>` and reject old timestamps. Webhooks are sent from the server, so private and loopback addresses are refused unless `SIGNAL_ALLOW_PRIVATE_WEBHOOKS=true`.
+
+Each check's rule says how many failed runs in a row make a location fail (default 2) and how many failing locations open an incident (default 2, or all locations if fewer run the check). A location is a region, or an agent without one. Failed deliveries are retried with backoff for about four hours.
+
 ## Configuration
 
 Server:
@@ -95,6 +105,7 @@ Server:
 | `SIGNAL_TRUST_PROXY` | `false` | use `X-Forwarded-For` (behind a reverse proxy) |
 | `SIGNAL_RETENTION_DAYS` | `30` | raw results |
 | `SIGNAL_ROLLUP_RETENTION_DAYS` | `400` | hourly rollups (charts beyond 24h) |
+| `SIGNAL_ALLOW_PRIVATE_WEBHOOKS` | `false` | let webhooks reach private/loopback addresses |
 | `SIGNAL_LOG_LEVEL` | `info` | |
 
 Agent:
@@ -125,8 +136,8 @@ See [deploy/README.md](deploy/README.md). CI builds multi-arch images to `ghcr.i
 
 1. ~~**M1**: HTTP/API checks, assertions, single/multi agent, UI, auth.~~
 2. ~~**M2**: region selection per check, paginated check assignment, agent enrollment and install script (systemd), releases with provenance, hourly rollups and latency-by-region charts.~~
-3. **M3**: browser checks with headless Chromium: JS errors, failed XHR/fetch, broken resources, DOM assertions, blank-page detection, Web Vitals, screenshot/HAR on failure.
-4. **M4**: invites and account management, alerting (Telegram, webhooks) with multi-region failure confirmation.
+3. ~~**M3**: browser checks with headless Chromium: JS errors, failed XHR/fetch, broken resources, DOM assertions, blank-page detection, Web Vitals, screenshot and request log on failure.~~
+4. **M4**: ~~alerting (Telegram, webhooks) with multi-region failure confirmation~~; invites and account management.
 
 ## License
 

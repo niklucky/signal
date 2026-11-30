@@ -57,6 +57,8 @@ Environment:
                          SIGNAL_BASE_URL (development only; default false)
   SIGNAL_RETENTION_DAYS  days of raw results to keep (default 30)
   SIGNAL_ROLLUP_RETENTION_DAYS  days of hourly rollups to keep (default 400)
+  SIGNAL_ALLOW_PRIVATE_WEBHOOKS  let webhooks reach private/loopback addresses
+                         (default false; webhooks are sent from the server)
   SIGNAL_LOG_LEVEL       debug, info, warn, error (default info)
 `
 
@@ -150,13 +152,14 @@ func serve(ctx context.Context) error {
 		return fmt.Errorf("SIGNAL_ROLLUP_RETENTION_DAYS: %w", err)
 	}
 	cfg := server.Config{
-		BaseURL:             strings.TrimRight(env("SIGNAL_BASE_URL", "http://localhost:8080"), "/"),
-		CookieSecure:        envBool("SIGNAL_COOKIE_SECURE", true),
-		TrustProxy:          envBool("SIGNAL_TRUST_PROXY", false),
-		AllowHTTPInstall:    envBool("SIGNAL_ALLOW_HTTP_INSTALL", false),
-		RetentionDays:       retention,
-		RollupRetentionDays: rollupRetention,
-		Version:             version,
+		BaseURL:              strings.TrimRight(env("SIGNAL_BASE_URL", "http://localhost:8080"), "/"),
+		CookieSecure:         envBool("SIGNAL_COOKIE_SECURE", true),
+		TrustProxy:           envBool("SIGNAL_TRUST_PROXY", false),
+		AllowHTTPInstall:     envBool("SIGNAL_ALLOW_HTTP_INSTALL", false),
+		RetentionDays:        retention,
+		RollupRetentionDays:  rollupRetention,
+		Version:              version,
+		AllowPrivateWebhooks: envBool("SIGNAL_ALLOW_PRIVATE_WEBHOOKS", false),
 	}
 	return withStore(ctx, func(st *store.Store) error {
 		srv, err := server.New(cfg, st, box)
@@ -164,6 +167,7 @@ func serve(ctx context.Context) error {
 			return err
 		}
 		go srv.RunJobs(ctx)
+		go srv.RunAlerts(ctx)
 
 		httpSrv := &http.Server{
 			Addr:              env("SIGNAL_LISTEN", ":8080"),

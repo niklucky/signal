@@ -83,3 +83,6 @@ footer { margin-top: 2rem; }
 .wf { position: relative; height: .6rem; background: rgba(128,128,128,.12); border-radius: 2px; }
 .wf span { display: block; height: 100%; background: #3c71f7; border-radius: 2px; }
 .requests tr.failed .wf span { background: #d64545; }
+.error-notice { border-left: 4px solid #d64545; }
+.chats { list-style: none; padding: 0; }
+.chats li { list-style: none; margin: .25rem 0; }

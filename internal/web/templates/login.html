@@ -3,6 +3,7 @@
   <h2>Sign in</h2>
   {{if .Data.Error}}<p class="error" role="alert">{{.Data.Error}}</p>{{end}}
   <form method="post" action="/login">
+    <input type="hidden" name="next" value="{{.Data.Next}}">
     <label>Email <input type="email" name="email" value="{{.Data.Email}}" autocomplete="username" required autofocus></label>
     <label>Password <input type="password" name="password" autocomplete="current-password" required></label>
     <button type="submit">Sign in</button>

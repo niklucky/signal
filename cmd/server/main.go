@@ -34,6 +34,9 @@ Usage:
   signal-server migrate                     apply database migrations and exit
   signal-server useradd -email E [-org N]   create a user and org (password from stdin)
   signal-server passwd -email E             set a user's password (from stdin)
+  signal-server invite -org ID [-role member|owner] [-note TEXT]
+                                            print a one-time invite link to an org
+                                            (valid 7 days; uses SIGNAL_BASE_URL)
   signal-server agent add -name N [-region R] [-org ID]
                                             create an agent and print its token;
                                             without -org it joins the shared pool
@@ -82,6 +85,8 @@ func main() {
 		err = useradd(ctx, args)
 	case "passwd":
 		err = passwd(ctx, args)
+	case "invite":
+		err = inviteCmd(ctx, args)
 	case "agent":
 		err = agentCmd(ctx, args)
 	case "version":
@@ -208,6 +213,30 @@ func readPassword(prompt string) (string, error) {
 		return "", errors.New("no password on stdin")
 	}
 	return strings.TrimRight(line, "\r\n"), nil
+}
+
+func inviteCmd(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("invite", flag.ExitOnError)
+	orgID := fs.Int64("org", 0, "org ID")
+	role := fs.String("role", store.RoleMember, "member or owner")
+	note := fs.String("note", "", "who the invite is for (a label)")
+	fs.Parse(args)
+	if *orgID <= 0 {
+		return errors.New("-org is required")
+	}
+	if *role != store.RoleMember && *role != store.RoleOwner {
+		return errors.New("-role must be member or owner")
+	}
+	base := strings.TrimRight(env("SIGNAL_BASE_URL", "http://localhost:8080"), "/")
+	return withStore(ctx, func(st *store.Store) error {
+		token := secret.NewToken(server.InviteTokenPrefix)
+		inv, err := st.CreateInvite(ctx, *orgID, 0, *note, *role, secret.HashToken(token), time.Now().Add(7*24*time.Hour))
+		if err != nil {
+			return err
+		}
+		fmt.Printf("invite %d (%s) to org %d, valid until %s:\n%s/invite/%s\n", inv.ID, inv.Role, *orgID, inv.ExpiresAt.UTC().Format(time.RFC3339), base, token)
+		return nil
+	})
 }
 
 func useradd(ctx context.Context, args []string) error {

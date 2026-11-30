@@ -82,7 +82,11 @@ func (s *Store) SetPassword(ctx context.Context, userID int64, passwordHash stri
 type Session struct {
 	User User
 	Org  Org
+	Role string // the user's role in Org
 }
+
+// Owner reports whether the session's user owns its org.
+func (s *Session) Owner() bool { return s.Role == RoleOwner }
 
 // CreateSession stores a session by token hash.
 func (s *Store) CreateSession(ctx context.Context, tokenHash []byte, userID, orgID int64, expires time.Time) error {
@@ -97,13 +101,13 @@ func (s *Store) CreateSession(ctx context.Context, tokenHash []byte, userID, org
 func (s *Store) SessionByToken(ctx context.Context, tokenHash []byte) (Session, error) {
 	var ss Session
 	err := s.pool.QueryRow(ctx, `
-		SELECT u.id, u.email, o.id, o.name
+		SELECT u.id, u.email, o.id, o.name, m.role
 		FROM sessions s
 		JOIN users u ON u.id = s.user_id
 		JOIN orgs o ON o.id = s.org_id
 		JOIN memberships m ON m.org_id = s.org_id AND m.user_id = s.user_id
 		WHERE s.token_hash = $1 AND s.expires_at > now()`, tokenHash).
-		Scan(&ss.User.ID, &ss.User.Email, &ss.Org.ID, &ss.Org.Name)
+		Scan(&ss.User.ID, &ss.User.Email, &ss.Org.ID, &ss.Org.Name, &ss.Role)
 	return ss, notFound(err)
 }
 

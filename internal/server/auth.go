@@ -83,12 +83,52 @@ func (s *Server) requireUser(next http.HandlerFunc) http.HandlerFunc {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
-		http.Redirect(w, r, "/login", http.StatusSeeOther)
+		target := "/login"
+		if r.Method == http.MethodGet && r.URL.Path != "/" {
+			target += "?next=" + url.QueryEscape(r.URL.RequestURI())
+		}
+		http.Redirect(w, r, target, http.StatusSeeOther)
 	}
 }
 
 func (s *Server) handleLoginPage(w http.ResponseWriter, r *http.Request) {
-	s.render(w, r, http.StatusOK, "login", "Sign in", "", map[string]string{})
+	s.render(w, r, http.StatusOK, "login", "Sign in", "", map[string]string{"Next": safeNext(r.URL.Query().Get("next"))})
+}
+
+// checkPassword compares a password with bounded concurrency (bcrypt is
+// expensive).
+func (s *Server) checkPassword(r *http.Request, hash, password string) bool {
+	select {
+	case bcryptSlots <- struct{}{}:
+		defer func() { <-bcryptSlots }()
+	case <-r.Context().Done():
+		return false
+	}
+	return bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)) == nil
+}
+
+// startSession signs a user in to an org.
+func (s *Server) startSession(w http.ResponseWriter, r *http.Request, userID, orgID int64) error {
+	token := secret.NewToken("")
+	expires := time.Now().Add(sessionTTL)
+	if err := s.store.CreateSession(r.Context(), secret.HashToken(token), userID, orgID, expires); err != nil {
+		return err
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name: s.sessionCookieName(), Value: token, Path: "/", Expires: expires,
+		HttpOnly: true, Secure: s.cfg.CookieSecure, SameSite: http.SameSiteLaxMode,
+	})
+	return nil
+}
+
+// clearSession ends the request's session and removes its cookie.
+func (s *Server) clearSession(w http.ResponseWriter, r *http.Request) {
+	if c, err := r.Cookie(s.sessionCookieName()); err == nil {
+		if err := s.store.DeleteSession(r.Context(), secret.HashToken(c.Value)); err != nil {
+			slog.Error("ending session failed", "err", err)
+		}
+	}
+	http.SetCookie(w, &http.Cookie{Name: s.sessionCookieName(), Path: "/", MaxAge: -1, HttpOnly: true, Secure: s.cfg.CookieSecure, SameSite: http.SameSiteLaxMode})
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
@@ -99,9 +139,10 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	email := strings.TrimSpace(r.PostFormValue("email"))
 	password := r.PostFormValue("password")
+	next := safeNext(r.PostFormValue("next"))
 	ip := s.clientIP(r)
 	fail := func(msg string) {
-		s.render(w, r, http.StatusUnauthorized, "login", "Sign in", "", map[string]string{"Error": msg, "Email": email})
+		s.render(w, r, http.StatusUnauthorized, "login", "Sign in", "", map[string]string{"Error": msg, "Email": email, "Next": next})
 	}
 	// Count the attempt before hashing so a burst of parallel requests
 	// cannot run more comparisons than the limit; success clears it.
@@ -136,28 +177,16 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		s.storeErr(w, r, err)
 		return
 	}
-	token := secret.NewToken("")
-	expires := time.Now().Add(sessionTTL)
-	if err := s.store.CreateSession(r.Context(), secret.HashToken(token), u.ID, org.ID, expires); err != nil {
+	if err := s.startSession(w, r, u.ID, org.ID); err != nil {
 		s.serverError(w, r, err)
 		return
 	}
 	s.limiter.reset(ip)
-	http.SetCookie(w, &http.Cookie{
-		Name: s.sessionCookieName(), Value: token, Path: "/", Expires: expires,
-		HttpOnly: true, Secure: s.cfg.CookieSecure, SameSite: http.SameSiteLaxMode,
-	})
-	http.Redirect(w, r, "/", http.StatusSeeOther)
+	http.Redirect(w, r, next, http.StatusSeeOther)
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
-	if c, err := r.Cookie(s.sessionCookieName()); err == nil {
-		if err := s.store.DeleteSession(r.Context(), secret.HashToken(c.Value)); err != nil {
-			s.serverError(w, r, err)
-			return
-		}
-	}
-	http.SetCookie(w, &http.Cookie{Name: s.sessionCookieName(), Path: "/", MaxAge: -1, HttpOnly: true, Secure: s.cfg.CookieSecure, SameSite: http.SameSiteLaxMode})
+	s.clearSession(w, r)
 	http.Redirect(w, r, "/login", http.StatusSeeOther)
 }
 

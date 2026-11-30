@@ -132,6 +132,19 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /alerts/channels/{id}/chats", s.requireUser(s.handleFindChats))
 	mux.HandleFunc("POST /incidents/{id}/close", s.requireUser(s.handleCloseIncident))
 
+	mux.HandleFunc("GET /team", s.requireUser(s.handleTeam))
+	mux.HandleFunc("POST /team/invites", s.requireOwner(s.handleCreateInvite))
+	mux.HandleFunc("POST /team/invites/{id}/revoke", s.requireOwner(s.handleRevokeInvite))
+	mux.HandleFunc("POST /team/members/{uid}/role", s.requireOwner(s.handleSetRole))
+	mux.HandleFunc("POST /team/members/{uid}/remove", s.requireUser(s.handleRemoveMember))
+	mux.HandleFunc("GET /settings", s.requireUser(s.handleSettings))
+	mux.HandleFunc("POST /settings/password", s.requireUser(s.handleChangePassword))
+	mux.HandleFunc("POST /settings/org", s.requireOwner(s.handleRenameOrg))
+	mux.HandleFunc("POST /orgs/{id}/switch", s.requireUser(s.handleSwitchOrg))
+	mux.HandleFunc("GET /invite/{token}", s.handleInvitePage)
+	mux.HandleFunc("POST /invite/{token}/accept", s.requireUser(s.handleAcceptInvite))
+	mux.HandleFunc("POST /invite/{token}/signup", s.handleInviteSignup)
+
 	mux.HandleFunc("GET /agents", s.requireUser(s.handleAgents))
 	mux.HandleFunc("POST /agents", s.requireUser(s.handleCreateAgent))
 	mux.HandleFunc("POST /agents/{id}/delete", s.requireUser(s.handleDeleteAgent))
@@ -196,12 +209,25 @@ func (s *Server) errorPage(w http.ResponseWriter, r *http.Request, status int, t
 	s.render(w, r, status, "error", title, "", map[string]string{"Title": title, "Message": msg})
 }
 
+func (s *Server) renderError(w http.ResponseWriter, r *http.Request, status int, msg string) {
+	title := http.StatusText(status)
+	s.errorPage(w, r, status, title, msg)
+}
+
+// logPath is a request path safe to log: invite links are credentials.
+func logPath(r *http.Request) string {
+	if strings.HasPrefix(r.URL.Path, "/invite/") {
+		return "/invite/<redacted>"
+	}
+	return r.URL.Path
+}
+
 func (s *Server) notFound(w http.ResponseWriter, r *http.Request) {
 	s.errorPage(w, r, http.StatusNotFound, "Not found", "This page does not exist or you do not have access to it.")
 }
 
 func (s *Server) serverError(w http.ResponseWriter, r *http.Request, err error) {
-	slog.Error("request failed", "method", r.Method, "path", r.URL.Path, "err", err)
+	slog.Error("request failed", "method", r.Method, "path", logPath(r), "err", err)
 	http.Error(w, "internal server error", http.StatusInternalServerError)
 }
 
@@ -267,7 +293,7 @@ func logRequests(next http.Handler) http.Handler {
 		if strings.HasPrefix(r.URL.Path, "/static/") || r.URL.Path == "/healthz" {
 			return
 		}
-		slog.Debug("request", "method", r.Method, "path", r.URL.Path, "status", rec.status, "dur", time.Since(start))
+		slog.Debug("request", "method", r.Method, "path", logPath(r), "status", rec.status, "dur", time.Since(start))
 	})
 }
 
@@ -278,7 +304,7 @@ func recoverer(next http.Handler) http.Handler {
 				if v == http.ErrAbortHandler {
 					panic(v)
 				}
-				slog.Error("panic", "path", r.URL.Path, "panic", v, "stack", string(debug.Stack()))
+				slog.Error("panic", "path", logPath(r), "panic", v, "stack", string(debug.Stack()))
 				http.Error(w, "internal server error", http.StatusInternalServerError)
 			}
 		}()

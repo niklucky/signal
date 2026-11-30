@@ -1,0 +1,23 @@
+{{define "content"}}
+{{$d := .Data}}
+<article class="narrow">
+  <h2>Join {{$d.Invite.OrgName}}</h2>
+  <p>You are invited to <strong>{{$d.Invite.OrgName}}</strong> on Signal as {{if eq $d.Invite.Role "owner"}}an owner{{else}}a member{{end}}.</p>
+  {{with $d.Error}}<p class="error" role="alert">{{.}}</p>{{end}}
+  {{if $d.Session}}
+  <form method="post" action="/invite/{{$d.Token}}/accept">
+    <button type="submit">Join as {{$d.Session.User.Email}}</button>
+  </form>
+  <p class="muted small">Not you? <a href="/login?next=/invite/{{$d.Token}}">Sign in with another account</a>.</p>
+  {{else}}
+  <h4>Create an account</h4>
+  <form method="post" action="/invite/{{$d.Token}}/signup">
+    <label>Email <input type="email" name="email" value="{{$d.Email}}" autocomplete="username" required></label>
+    <label>Password <input type="password" name="password" autocomplete="new-password" minlength="10" maxlength="72" required></label>
+    <label>Repeat password <input type="password" name="confirm" autocomplete="new-password" minlength="10" maxlength="72" required></label>
+    <button type="submit">Create account and join</button>
+  </form>
+  <p class="muted small">Already have an account? <a href="/login?next=/invite/{{$d.Token}}">Sign in</a>, then you can join with it.</p>
+  {{end}}
+</article>
+{{end}}

@@ -407,14 +407,12 @@ func TestInvitesOfFormerOwners(t *testing.T) {
 		t.Fatalf("invite error headers: %v", resp.Header)
 	}
 
-	// Revoking and accepting the same invite at once never errors out.
-	for i := range 10 {
+	// Revoking and accepting the same invite at once never errors out. The
+	// accepting user is the revoking owner, so both lock the same
+	// membership row (the original deadlock).
+	for range 20 {
 		token := secret.NewToken(server.InviteTokenPrefix)
 		inv, err := e.st.CreateInvite(ctx, org.ID, bobUser.ID, "", store.RoleMember, secret.HashToken(token), time.Now().Add(time.Hour))
-		if err != nil {
-			t.Fatal(err)
-		}
-		u, _, err := e.st.CreateUserWithOrg(ctx, "u"+strconv.Itoa(i)+"@example.com", "x", "o")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -422,10 +420,16 @@ func TestInvitesOfFormerOwners(t *testing.T) {
 		var revokeErr, acceptErr error
 		wg.Add(2)
 		go func() { defer wg.Done(); revokeErr = e.st.RevokeInvite(ctx, org.ID, bobUser.ID, inv.ID) }()
-		go func() { defer wg.Done(); _, acceptErr = e.st.AcceptInvite(ctx, secret.HashToken(token), u.ID) }()
+		go func() { defer wg.Done(); _, acceptErr = e.st.AcceptInvite(ctx, secret.HashToken(token), bobUser.ID) }()
 		wg.Wait()
 		if (revokeErr != nil && revokeErr != store.ErrNotFound) || (acceptErr != nil && acceptErr != store.ErrInviteInvalid) {
 			t.Fatalf("revoke/accept race: %v / %v", revokeErr, acceptErr)
 		}
+	}
+
+	// Lock keys work for any bigint ID (CLI invite to a huge org ID: the
+	// org does not exist, but the lock must not fail first).
+	if _, err := e.st.CreateInvite(ctx, 3_000_000_000, 0, "", store.RoleMember, []byte("big"), time.Now().Add(time.Hour)); err == nil || !strings.Contains(err.Error(), "foreign key") {
+		t.Fatalf("huge org ID should fail only on the missing org: %v", err)
 	}
 }

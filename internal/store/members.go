@@ -61,7 +61,7 @@ func (s *Store) ListMembers(ctx context.Context, orgID int64) ([]Member, error) 
 // transaction that changes them takes it first, so they cannot deadlock
 // on rows locked in different orders.
 func lockOrg(ctx context.Context, tx pgx.Tx, orgID int64) error {
-	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('signal.org-members'), ($1 % 2147483647)::int)`, orgID)
+	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('signal.org-members'), ($1::bigint % 2147483647)::int)`, orgID)
 	return err
 }
 
@@ -214,6 +214,9 @@ func (s *Store) SwitchSessionOrg(ctx context.Context, tokenHash []byte, userID, 
 // RenameOrg renames an org on behalf of actorID (an owner).
 func (s *Store) RenameOrg(ctx context.Context, orgID, actorID int64, name string) error {
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if err := lockOrg(ctx, tx, orgID); err != nil {
+			return err
+		}
 		if err := requireActingOwner(ctx, tx, orgID, actorID); err != nil {
 			return err
 		}
@@ -384,7 +387,8 @@ func useInvite(ctx context.Context, tx pgx.Tx, tokenHash []byte, userID int64) (
 	// from the operator's CLI have no creator).
 	err = tx.QueryRow(ctx, `
 		SELECT i.id, i.org_id, o.name, i.role FROM invites i JOIN orgs o ON o.id = i.org_id
-		WHERE i.token_hash = $1 AND i.accepted_at IS NULL AND i.expires_at > now()
+		WHERE i.token_hash = $1 AND i.accepted_at IS NULL
+		  AND i.expires_at > clock_timestamp() -- now() is when the transaction began, before waiting for the lock
 		  AND (i.created_by IS NULL OR EXISTS (SELECT 1 FROM memberships m
 		        WHERE m.org_id = i.org_id AND m.user_id = i.created_by AND m.role = 'owner'))
 		FOR UPDATE OF i`, tokenHash).Scan(&inv.ID, &inv.OrgID, &inv.OrgName, &inv.Role)

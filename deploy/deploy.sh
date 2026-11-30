@@ -16,6 +16,7 @@
 #   SIGNAL_SERVICES    services that run Signal images (default "server agent";
 #                      ones missing from the compose file are skipped)
 #   SIGNAL_HEALTH_URL  default https://$SIGNAL_DOMAIN/healthz (from .env)
+#   SIGNAL_DOCKER_CONFIG  Docker config dir for pulls (default $SIGNAL_DIR/.docker)
 #
 # Rollback restores the previous image only. Migrations are not reverted, so
 # migrations must stay compatible with the previous release.
@@ -29,6 +30,13 @@ die() {
 dir=${SIGNAL_DIR:-/opt/signal}
 cd "$dir" || die "cannot enter $dir"
 [ -f .env ] || die "$dir/.env is missing"
+
+# A Docker config of our own: the deploy user may be logged in to ghcr.io
+# for other projects, and GHCR denies public images to credentials without
+# access instead of falling back to anonymous pulls. For private images:
+#   docker --config /opt/signal/.docker login ghcr.io
+export DOCKER_CONFIG="${SIGNAL_DOCKER_CONFIG:-$dir/.docker}"
+mkdir -p "$DOCKER_CONFIG"
 
 tag=${1:-${SSH_ORIGINAL_COMMAND:-}}
 printf '%s' "$tag" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$' || die "invalid image tag"

@@ -22,6 +22,10 @@
 #   --name NAME           agent name (default: hostname)
 #   --version TAG         release to install, e.g. v0.2.0 (default: latest)
 #   --allow-private       allow checks against private networks (private agents only)
+#   --browser             run browser checks: installs Chromium (Debian) or uses an
+#                         existing Chromium/Google Chrome, and relaxes the unit's
+#                         hardening as far as Chromium's sandbox and JIT need
+#   --no-browser          turn browser checks off again (with --upgrade)
 #   --require-provenance  refuse to install unless the GitHub build attestation
 #                         verifies (needs an authenticated `gh` CLI)
 #   --binary PATH         install this signal-agent binary instead of downloading
@@ -46,6 +50,8 @@ CRED_FILE="$CONF_DIR/agent.env"
 STATE_DIR="/var/lib/signal-agent-installer"
 USER_MARKER="$STATE_DIR/created-user"
 PRIVATE_SETTING="$STATE_DIR/allow-private"
+BROWSER_SETTING="$STATE_DIR/browser"
+AGENT_HOME="/var/lib/signal-agent"
 INSTALL_LOCK="$STATE_DIR/lock"
 UNIT="/etc/systemd/system/signal-agent.service"
 USER_NAME="signal-agent"
@@ -56,6 +62,7 @@ TOKEN_FILE=""
 NAME=""
 VERSION="latest"
 ALLOW_PRIVATE=""
+BROWSER=""
 MODE="install"
 LOCAL_BINARY=""
 REQUIRE_PROVENANCE="false"
@@ -73,12 +80,14 @@ while [ $# -gt 0 ]; do
 	--name) NAME="${2:-}"; shift 2 ;;
 	--version) VERSION="${2:-}"; shift 2 ;;
 	--allow-private) ALLOW_PRIVATE="true"; shift ;;
+	--browser) BROWSER="true"; shift ;;
+	--no-browser) BROWSER="false"; shift ;;
 	--require-provenance) REQUIRE_PROVENANCE="true"; shift ;;
 	--binary) LOCAL_BINARY="${2:-}"; shift 2 ;;
 	--insecure-http) INSECURE_HTTP="true"; shift ;;
 	--upgrade) MODE="upgrade"; shift ;;
 	--uninstall) MODE="uninstall"; shift ;;
-	-h | --help) sed -n '2,40p' "$0" 2>/dev/null || true; exit 0 ;;
+	-h | --help) sed -n '2,44p' "$0" 2>/dev/null || true; exit 0 ;;
 	*) die "unknown option: $1" ;;
 	esac
 done
@@ -130,7 +139,8 @@ uninstall() {
 			die "could not remove user $USER_NAME; rerun --uninstall after fixing that"
 		fi
 	fi
-	rm -f "$USER_MARKER" "$PRIVATE_SETTING"
+	rm -rf "$AGENT_HOME"
+	rm -f "$USER_MARKER" "$PRIVATE_SETTING" "$BROWSER_SETTING"
 	info "Removed. Delete the agent on the server's Agents page as well."
 }
 
@@ -294,6 +304,77 @@ fi
 install -d -m 0700 "$STATE_DIR"
 echo "$ALLOW_PRIVATE" >"$PRIVATE_SETTING"
 
+# Browser checks: kept on upgrade unless overridden, like private targets.
+if [ -z "$BROWSER" ]; then
+	BROWSER="false"
+	if [ "$MODE" = "upgrade" ] && [ -f "$BROWSER_SETTING" ] && [ "$(cat "$BROWSER_SETTING")" = "true" ]; then
+		BROWSER="true"
+	fi
+fi
+BROWSER_BIN=""
+if [ "$BROWSER" = "true" ]; then
+	# Snap-packaged Chromium cannot run confined inside a system service.
+	# Ubuntu ships it as /snap/bin links to /usr/bin/snap and as wrapper
+	# scripts (the transitional chromium-browser package) that launch it.
+	is_snap() {
+		real="$(readlink -f "$1")"
+		case "$1" in /snap/*) return 0 ;; esac
+		case "$real" in /snap/* | */bin/snap) return 0 ;; esac
+		first=""
+		IFS= read -r first <"$real" 2>/dev/null || true
+		case "$first" in
+		'#!'*) grep -q snap "$real" && return 0 ;;
+		esac
+		return 1
+	}
+	# Every PATH entry is searched: a skipped Snap wrapper must not hide a
+	# usable browser later in PATH.
+	find_browser() {
+		for c in chromium google-chrome-stable google-chrome chromium-browser; do
+			for dir in $(printf '%s' "${PATH:-/usr/bin:/bin}" | tr ':' ' '); do
+				p="$dir/$c"
+				if [ ! -f "$p" ] || [ ! -x "$p" ]; then continue; fi
+				is_snap "$p" && continue
+				echo "$p"
+				return 0
+			done
+		done
+		return 1
+	}
+	if ! BROWSER_BIN="$(find_browser)"; then
+		if grep -q '^ID=debian$' /etc/os-release 2>/dev/null; then
+			info "Installing Chromium"
+			DEBIAN_FRONTEND=noninteractive apt-get update -q
+			DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends chromium fonts-liberation
+			BROWSER_BIN="$(find_browser)" || die "Chromium was installed but not found"
+		else
+			die "--browser needs Chromium or Google Chrome (not the snap). On Ubuntu, install Google Chrome from Google's apt repository, then rerun."
+		fi
+	fi
+	info "Browser checks enabled with $BROWSER_BIN"
+fi
+echo "$BROWSER" >"$BROWSER_SETTING"
+
+# Chromium needs a writable home, JIT (writable+executable memory) and the
+# namespaces of its sandbox; everything else stays as hardened as without it.
+if [ "$BROWSER" = "true" ]; then
+	BROWSER_ENV="Environment=SIGNAL_BROWSER=$BROWSER_BIN
+Environment=HOME=$AGENT_HOME
+StateDirectory=signal-agent"
+	MDWE="no"
+	NAMESPACES="user pid net"
+	# A deny-list: Chromium's sandbox needs syscalls outside @system-service
+	# (chroot, namespaces). Mounting, keyrings, io_uring, userfaultfd and
+	# BPF stay blocked.
+	SYSCALLS="~@clock @cpu-emulation @debug @keyring @module @obsolete @raw-io @reboot @swap mount umount2 pivot_root move_mount open_tree fsopen fsconfig fsmount fspick mount_setattr io_uring_setup io_uring_enter io_uring_register userfaultfd bpf"
+else
+	BROWSER_ENV=""
+	MDWE="yes"
+	NAMESPACES="yes"
+	SYSCALLS="@system-service
+SystemCallFilter=~@privileged @resources"
+fi
+
 info "Writing systemd unit"
 cat >"$TMP/signal-agent.service" <<EOF
 [Unit]
@@ -307,11 +388,13 @@ User=$USER_NAME
 Group=$USER_NAME
 Environment=SIGNAL_CREDENTIALS_FILE=$CRED_FILE
 Environment=SIGNAL_ALLOW_PRIVATE_TARGETS=$ALLOW_PRIVATE
+$BROWSER_ENV
 ExecStart=$BIN
 Restart=always
 RestartSec=5
 
-# Hardening: the agent only needs outbound network access.
+# Hardening: the agent only needs outbound network access (see the
+# installer for what --browser relaxes).
 NoNewPrivileges=yes
 CapabilityBoundingSet=
 AmbientCapabilities=
@@ -327,16 +410,15 @@ ProtectClock=yes
 ProtectHostname=yes
 ProtectProc=invisible
 ProcSubset=pid
-RestrictNamespaces=yes
+RestrictNamespaces=$NAMESPACES
 RestrictRealtime=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
-MemoryDenyWriteExecute=yes
+MemoryDenyWriteExecute=$MDWE
 RemoveIPC=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 SystemCallArchitectures=native
-SystemCallFilter=@system-service
-SystemCallFilter=~@privileged @resources
+SystemCallFilter=$SYSCALLS
 UMask=0077
 
 [Install]

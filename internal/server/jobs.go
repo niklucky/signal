@@ -105,6 +105,9 @@ func (s *Server) cleanup(ctx context.Context, now time.Time) {
 			slog.Error("rollup retention cleanup failed", "err", err)
 		}
 	}
+	if _, err := s.store.PruneArtifacts(ctx, store.ArtifactsPerCheck); err != nil {
+		slog.Error("artifact cleanup failed", "err", err)
+	}
 	if _, err := s.store.DeleteExpiredSessions(ctx); err != nil {
 		slog.Error("session cleanup failed", "err", err)
 	}

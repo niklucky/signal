@@ -120,6 +120,7 @@
         <details class="result-details">
           <summary class="small">{{if .Error}}{{.Error}}{{else}}{{len .Assertions}} assertions{{end}}</summary>
           <p class="small mono">DNS {{ms .Timings.DNSMS}} · connect {{ms .Timings.ConnectMS}} · TLS {{ms .Timings.TLSMS}} · TTFB {{ms .Timings.TTFBMS}}</p>
+          {{if .HasArtifacts}}<p class="small"><a href="/checks/{{$c.ID}}/results/{{.ID}}">Screenshot and requests of this run →</a></p>{{end}}
           {{with .Browser}}
           <p class="small mono">LCP {{msp .LCPMS}} · FCP {{msp .FCPMS}} · CLS {{cls .CLS}} · {{.Requests}} requests · {{bytes .TransferBytes}}{{if .Blank}} · <span class="error">blank</span>{{end}}</p>
           {{template "page-messages" .}}

@@ -40,6 +40,10 @@ func browserSpec(url string, assertions ...check.Assertion) *check.Spec {
 func serve(t *testing.T, pages map[string]string) *httptest.Server {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/moved.png" {
+			http.Redirect(w, r, "/missing.png", http.StatusFound)
+			return
+		}
 		body, ok := pages[r.URL.Path]
 		if !ok {
 			http.NotFound(w, r)
@@ -468,5 +472,230 @@ func TestRunFollowsCrossSiteFrames(t *testing.T) {
 	}
 	if res.Timings.TotalMS < 1200 {
 		t.Errorf("network idle did not wait for the cross-site frame: %.0f ms", res.Timings.TotalMS)
+	}
+}
+
+func TestRunSendsHeadersOnlyToOwnOrigin(t *testing.T) {
+	r := testRunner(t, true)
+	var thirdPartySaw atomic.Value
+	thirdPartySaw.Store("")
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if v := r.Header.Get("X-Token"); v != "" {
+			thirdPartySaw.Store(r.URL.Path + "=" + v)
+		}
+		w.Header().Set("Content-Type", "application/javascript")
+		fmt.Fprint(w, "window.loaded = (window.loaded || 0) + 1;")
+	}))
+	defer other.Close()
+	var ownSaw atomic.Int32
+	own := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Token") == "s3cret" && r.Header.Get("Accept-Language") == "de" {
+			ownSaw.Add(1)
+		}
+		switch r.URL.Path {
+		case "/redirect.js":
+			http.Redirect(w, r, other.URL+"/after-redirect.js", http.StatusFound)
+		case "/app.js":
+			w.Header().Set("Content-Type", "application/javascript")
+			fmt.Fprint(w, "1;")
+		default:
+			w.Header().Set("Content-Type", "text/html")
+			fmt.Fprint(w, `<!doctype html><title>t</title><p>hi</p>
+<script src="/app.js"></script><script src="/redirect.js"></script><script src="`+other.URL+`/third.js"></script>`)
+		}
+	}))
+	defer own.Close()
+	s := browserSpec(own.URL + "/")
+	s.Browser.Headers = []check.Header{{Name: "X-Token", Value: "s3cret", Secret: true}, {Name: "Accept-Language", Value: "de"}}
+	s.Browser.WaitUntil = check.WaitNetworkIdle
+	res := r.Run(context.Background(), s)
+	if !res.OK {
+		t.Fatalf("run failed: %q", res.Error)
+	}
+	if ownSaw.Load() < 3 { // document, /app.js, /redirect.js
+		t.Errorf("own origin got the headers %d times, want 3", ownSaw.Load())
+	}
+	if v := thirdPartySaw.Load().(string); v != "" {
+		t.Fatalf("header leaked to another origin: %s", v)
+	}
+}
+
+func TestRunKeepsArtifactsOfFailedRuns(t *testing.T) {
+	r := testRunner(t, true)
+	srv := serve(t, map[string]string{
+		"/": `<!doctype html><html><body style="background:#fff"><h1>Store</h1><img src="/missing.png"><img src="/moved.png"></body></html>`,
+	})
+	res := r.Run(context.Background(), browserSpec(srv.URL+"/", check.Assertion{Source: check.SourceSelector, Path: "#buy", Op: check.OpExists}))
+	if res.OK {
+		t.Fatal("expected failure")
+	}
+	b := res.Browser
+	if len(b.Screenshot) < 100 || b.Screenshot[0] != 0xFF || b.Screenshot[1] != 0xD8 || len(b.Screenshot) > check.MaxScreenshot {
+		t.Fatalf("screenshot: %d bytes", len(b.Screenshot))
+	}
+	if len(b.RequestLog) < 2 || b.RequestLog[0].Status != 200 || b.RequestLog[0].Type != "Document" {
+		t.Fatalf("request log: %+v", b.RequestLog)
+	}
+	var missing *check.RequestEntry
+	for i := range b.RequestLog {
+		if strings.HasSuffix(b.RequestLog[i].URL, "/missing.png") {
+			missing = &b.RequestLog[i]
+		}
+	}
+	if missing == nil || missing.Status != 404 || missing.DurationMS <= 0 {
+		t.Fatalf("missing.png entry: %+v", missing)
+	}
+	var redirected bool
+	for _, e := range b.RequestLog {
+		if strings.HasSuffix(e.URL, "/moved.png") && e.Status == http.StatusFound {
+			redirected = true
+		}
+	}
+	if !redirected {
+		t.Errorf("redirect hop without its status: %+v", b.RequestLog)
+	}
+
+	// Passing runs carry no artifacts.
+	res = r.Run(context.Background(), browserSpec(srv.URL+"/", check.Assertion{Source: check.SourceText, Op: check.OpContains, Value: "Store"}))
+	if !res.OK || res.Browser.Screenshot != nil || res.Browser.RequestLog != nil {
+		t.Fatalf("passing run: ok=%v screenshot=%d log=%d", res.OK, len(res.Browser.Screenshot), len(res.Browser.RequestLog))
+	}
+
+	// A timed-out page still gets a screenshot.
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/slow.js" {
+			select {
+			case <-r.Context().Done():
+			case <-time.After(10 * time.Second):
+			}
+			return
+		}
+		fmt.Fprint(w, `<!doctype html><h1>Half loaded</h1><script src="/slow.js"></script>`)
+	}))
+	defer slow.Close()
+	s := browserSpec(slow.URL + "/")
+	s.TimeoutMS = 1500
+	res = r.Run(context.Background(), s)
+	if res.OK || !strings.HasPrefix(res.Error, "timeout") || len(res.Browser.Screenshot) == 0 {
+		t.Fatalf("timeout: %q, screenshot %d bytes", res.Error, len(res.Browser.Screenshot))
+	}
+}
+
+func TestRunFailsFastWhenHeadersAreRefused(t *testing.T) {
+	r := testRunner(t, true)
+	srv := serve(t, map[string]string{"/": `<!doctype html><p>x</p>`})
+	s := browserSpec(srv.URL + "/")
+	// Validation refuses this header; an older agent spec could still
+	// carry one, and the run must fail clearly rather than hang.
+	s.Browser.Headers = []check.Header{{Name: "Keep-Alive", Value: "timeout=5"}}
+	start := time.Now()
+	res := r.Run(context.Background(), s)
+	if res.OK || !strings.HasPrefix(res.Error, "the browser refused the check's headers") {
+		t.Fatalf("got ok=%v %q", res.OK, res.Error)
+	}
+	if d := time.Since(start); d > 8*time.Second {
+		t.Fatalf("took %s", d)
+	}
+}
+
+func TestRequestOrigin(t *testing.T) {
+	for raw, want := range map[string]string{
+		"https://example.com/x?y":   "https://example.com",
+		"https://example.com:8443/": "https://example.com:8443",
+		"http://[::1]:8080/":        "http://[::1]:8080",
+		"https://example.com./":     "https://example.com.",
+		"data:text/html,x":          "",
+		"blob:https://example.com/": "",
+	} {
+		if got := requestOrigin(raw); got != want {
+			t.Errorf("requestOrigin(%q) = %q, want %q", raw, got, want)
+		}
+	}
+}
+
+func TestRunKeepsHeadersFromOtherOriginsPages(t *testing.T) {
+	r := testRunner(t, true)
+	var ownFetch, foreignFetch atomic.Value
+	ownFetch.Store("")
+	foreignFetch.Store("")
+	var ownURL string
+	foreign := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprintf(w, `<!doctype html><title>foreign</title><script>fetch(%q, {mode: "cors"}).then(r => r.text()).then(t => document.title = "read:" + t)</script>`, ownURL+"/api?from=foreign")
+	}))
+	defer foreign.Close()
+	own := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api":
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+			if r.URL.Query().Get("from") == "foreign" {
+				foreignFetch.Store(r.Header.Get("X-Token"))
+			} else {
+				ownFetch.Store(r.Header.Get("X-Token"))
+			}
+			fmt.Fprint(w, "ok")
+		default:
+			w.Header().Set("Content-Type", "text/html")
+			fmt.Fprintf(w, `<!doctype html><title>own</title><script>fetch("/api").then(() => location.href = %q)</script>`, foreign.URL+"/")
+		}
+	}))
+	defer own.Close()
+	ownURL = own.URL
+	s := browserSpec(own.URL + "/")
+	s.Browser.Headers = []check.Header{{Name: "X-Token", Value: "s3cret", Secret: true}}
+	s.Browser.WaitUntil = check.WaitNetworkIdle
+	res := r.Run(context.Background(), s)
+	if res.Browser == nil || res.Browser.Title != "read:ok" {
+		t.Fatalf("scenario did not run: %q", res.Error)
+	}
+	if v := ownFetch.Load().(string); v != "s3cret" {
+		t.Errorf("own page's fetch lacked the header: %q", v)
+	}
+	if v := foreignFetch.Load().(string); v != "" {
+		t.Fatalf("a page of another origin fetched with the secret header: %q", v)
+	}
+}
+
+// TestRunKeepsHeadersFromForeignNavigations: a foreign page must not be able
+// to submit a form (a navigation) to the check's origin with its headers;
+// the check's own navigation, written with a non-canonical port, still gets
+// them (origins come from Chromium's parser).
+func TestRunKeepsHeadersFromForeignNavigations(t *testing.T) {
+	r := testRunner(t, true)
+	var first, submitted atomic.Value
+	first.Store("")
+	submitted.Store("none")
+	var ownURL string
+	foreign := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprintf(w, `<!doctype html><form method="post" action=%q><input name="a" value="1"></form><script>document.forms[0].submit()</script>`, ownURL+"/submit")
+	}))
+	defer foreign.Close()
+	own := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		switch r.URL.Path {
+		case "/submit":
+			submitted.Store(r.Header.Get("X-Token"))
+			fmt.Fprint(w, `<!doctype html><title>submitted</title>`)
+		default:
+			first.Store(r.Header.Get("X-Token"))
+			fmt.Fprintf(w, `<!doctype html><title>own</title><script>location.href = %q</script>`, foreign.URL+"/")
+		}
+	}))
+	defer own.Close()
+	ownURL = own.URL
+	// A leading zero in the port: Chromium canonicalizes it away.
+	s := browserSpec(strings.Replace(own.URL, "127.0.0.1:", "127.0.0.1:0", 1) + "/")
+	s.Browser.Headers = []check.Header{{Name: "X-Token", Value: "s3cret", Secret: true}}
+	s.Browser.WaitUntil = check.WaitNetworkIdle
+	res := r.Run(context.Background(), s)
+	if res.Browser == nil || res.Browser.Title != "submitted" {
+		t.Fatalf("scenario did not run: %q", res.Error)
+	}
+	if v := first.Load().(string); v != "s3cret" {
+		t.Errorf("the check's own navigation lacked the header: %q", v)
+	}
+	if v := submitted.Load().(string); v != "" {
+		t.Fatalf("a foreign page's form submission carried the secret header: %q", v)
 	}
 }

@@ -135,3 +135,48 @@ func TestContinuationMustMatchSnapshot(t *testing.T) {
 		t.Fatalf("jobs started from a mixed assignment: %d", len(a.jobs))
 	}
 }
+
+func TestResultQueueStripsArtifactsFirst(t *testing.T) {
+	old := maxBufferedBytes
+	maxBufferedBytes = 2 << 20
+	defer func() { maxBufferedBytes = old }()
+	var q resultQueue
+	shot := make([]byte, 250<<10) // ~333 KiB as base64
+	for i := range 12 {
+		q.push(check.Result{CheckID: int64(i + 1), Browser: &check.BrowserResult{Screenshot: shot, RequestLog: []check.RequestEntry{{URL: "https://x"}}}})
+	}
+	if q.len() != 12 {
+		t.Fatalf("results were dropped while artifacts could be stripped: %d left", q.len())
+	}
+	if q.bytes > maxBufferedBytes {
+		t.Fatalf("over budget: %d", q.bytes)
+	}
+	if q.items[0].Browser.Screenshot != nil || q.items[11].Browser.Screenshot == nil {
+		t.Fatal("expected the oldest artifacts stripped and the newest kept")
+	}
+	sum := 0
+	for _, s := range q.sizes {
+		sum += s
+	}
+	if sum != q.bytes {
+		t.Fatalf("size accounting off: %d != %d", sum, q.bytes)
+	}
+}
+
+func TestArtifactsWaitingForTheSenderAreBounded(t *testing.T) {
+	old := maxPendingArtifacts
+	maxPendingArtifacts = 1 << 20
+	defer func() { maxPendingArtifacts = old }()
+	a := &Agent{}
+	shot := make([]byte, 300<<10)
+	kept := 0
+	for range 10 {
+		r := a.admitArtifacts(check.Result{Browser: &check.BrowserResult{Screenshot: shot}})
+		if r.Browser.Screenshot != nil {
+			kept++
+		}
+	}
+	if kept != 3 || a.pendingArtifacts.Load() > maxPendingArtifacts {
+		t.Fatalf("kept %d screenshots, %d bytes pending", kept, a.pendingArtifacts.Load())
+	}
+}

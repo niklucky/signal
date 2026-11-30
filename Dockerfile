@@ -17,6 +17,20 @@ COPY --from=build /out/signal-agent /usr/local/bin/signal-agent
 USER nonroot:nonroot
 ENTRYPOINT ["/usr/local/bin/signal-agent"]
 
+# Agent with Chromium for browser checks. Runs as a regular user so
+# Chromium keeps its sandbox (see README: the container needs user
+# namespaces, e.g. Docker's default seccomp profile on a recent kernel).
+FROM debian:12-slim AS agent-browser
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends chromium ca-certificates fonts-liberation fonts-noto-color-emoji tini \
+ && rm -rf /var/lib/apt/lists/* \
+ && useradd --system --uid 10001 --create-home --home-dir /home/agent --shell /usr/sbin/nologin agent
+COPY --from=build /out/signal-agent /usr/local/bin/signal-agent
+ENV SIGNAL_BROWSER=/usr/bin/chromium
+USER agent
+# tini reaps Chromium's leftover processes (the agent is not an init).
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/signal-agent"]
+
 FROM gcr.io/distroless/static-debian12:nonroot AS server
 COPY --from=build /out/signal-server /usr/local/bin/signal-server
 USER nonroot:nonroot

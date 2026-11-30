@@ -41,6 +41,13 @@ func TestValidateBrowser(t *testing.T) {
 	if err := s.Validate(); err == nil || !strings.Contains(err.Error(), "between 60") {
 		t.Errorf("30 s browser interval: %v", err)
 	}
+	for _, name := range []string{"Set-Cookie", "Keep-Alive", "Proxy-Authorization", "Sec-Fetch-Site"} {
+		s = bspec()
+		s.Browser.Headers = []Header{{Name: name, Value: "x"}}
+		if err := s.Validate(); err == nil {
+			t.Errorf("header %s accepted on a browser check", name)
+		}
+	}
 	s = bspec()
 	s.Browser.WaitUntil = "domcontentloaded"
 	if err := s.Validate(); err == nil {

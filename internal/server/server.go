@@ -107,6 +107,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /checks/{id}/toggle", s.requireUser(s.handleToggleCheck))
 	mux.HandleFunc("POST /checks/{id}/delete", s.requireUser(s.handleDeleteCheck))
 	mux.HandleFunc("GET /checks/{id}/series.json", s.requireUser(s.handleCheckSeries))
+	mux.HandleFunc("GET /checks/{id}/results/{rid}", s.requireUser(s.handleResultArtifacts))
+	mux.HandleFunc("GET /checks/{id}/results/{rid}/screenshot.jpg", s.requireUser(s.handleScreenshot))
 
 	mux.HandleFunc("GET /agents", s.requireUser(s.handleAgents))
 	mux.HandleFunc("POST /agents", s.requireUser(s.handleCreateAgent))

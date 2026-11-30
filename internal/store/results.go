@@ -36,10 +36,21 @@ func (s *Store) InsertResults(ctx context.Context, a Agent, results []check.Resu
 		if r.RunID != "" {
 			runID = &r.RunID
 		}
-		var browser []byte
+		// Artifacts go to their own table; results keep the summary.
+		var browser, requestLog []byte
+		var screenshot []byte
 		if r.Browser != nil {
+			b := *r.Browser
+			screenshot = b.Screenshot
+			if len(b.RequestLog) > 0 {
+				var err error
+				if requestLog, err = json.Marshal(b.RequestLog); err != nil {
+					return 0, err
+				}
+			}
+			b.Screenshot, b.RequestLog = nil, nil
 			var err error
-			if browser, err = json.Marshal(r.Browser); err != nil {
+			if browser, err = json.Marshal(b); err != nil {
 				return 0, err
 			}
 		}
@@ -56,7 +67,11 @@ func (s *Store) InsertResults(ctx context.Context, a Agent, results []check.Resu
 			  AND $3 >= `+prunedBeforeSQL+` -- hours already pruned keep their archived rollups
 			FOR KEY SHARE OF c -- skip checks being deleted instead of failing the FK and the batch
 			ON CONFLICT (agent_id, run_id) DO NOTHING
-			RETURNING check_id, agent_id, started_at
+			RETURNING id, check_id, agent_id, started_at
+		), artifacts AS (
+			INSERT INTO result_artifacts (result_id, check_id, screenshot, request_log)
+			SELECT ins.id, ins.check_id, $20, $21 FROM ins JOIN checks c ON c.id = ins.check_id
+			WHERE ($20::bytea IS NOT NULL OR $21::jsonb IS NOT NULL) AND NOT $4 AND c.type = 'browser'
 		), dirty AS (
 			INSERT INTO rollup_dirty (check_id, agent_id, hour)
 			SELECT check_id, agent_id, `+hourExpr("started_at")+` FROM ins WHERE started_at < $18
@@ -65,7 +80,7 @@ func (s *Store) InsertResults(ctx context.Context, a Agent, results []check.Resu
 		SELECT count(*) FROM ins`,
 			r.CheckID, a.ID, r.StartedAt, r.OK, r.StatusCode, r.Error,
 			r.Timings.TotalMS, r.Timings.DNSMS, r.Timings.ConnectMS, r.Timings.TLSMS, r.Timings.TTFBMS,
-			r.BodySize, r.TLSExpiresAt, assertions, runID, a.OrgID, a.Region, lateBefore, browser)
+			r.BodySize, r.TLSExpiresAt, assertions, runID, a.OrgID, a.Region, lateBefore, browser, screenshot, requestLog)
 	}
 	stored := 0
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
@@ -101,13 +116,16 @@ type StoredResult struct {
 	TLSExpiresAt *time.Time
 	Assertions   []check.AssertionResult
 	Browser      *check.BrowserResult
+	// HasArtifacts is set when a screenshot or request log was kept.
+	HasArtifacts bool
 }
 
 // RecentResults returns the newest results for a check, newest first.
 func (s *Store) RecentResults(ctx context.Context, orgID, checkID int64, limit int) ([]StoredResult, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT r.id, r.agent_id, a.name, a.region, r.started_at, r.ok, r.status_code, r.error,
-		       r.total_ms, r.dns_ms, r.connect_ms, r.tls_ms, r.ttfb_ms, r.body_size, r.tls_expires_at, r.assertions, r.browser
+		       r.total_ms, r.dns_ms, r.connect_ms, r.tls_ms, r.ttfb_ms, r.body_size, r.tls_expires_at, r.assertions, r.browser,
+		       EXISTS (SELECT 1 FROM result_artifacts ra WHERE ra.result_id = r.id)
 		FROM results r
 		JOIN checks c ON c.id = r.check_id
 		JOIN agents a ON a.id = r.agent_id
@@ -124,7 +142,7 @@ func (s *Store) RecentResults(ctx context.Context, orgID, checkID int64, limit i
 		var t [5]float32
 		var assertions, browser []byte
 		if err := rows.Scan(&r.ID, &r.AgentID, &r.AgentName, &r.AgentRegion, &r.StartedAt, &r.OK, &r.StatusCode, &r.Error,
-			&t[0], &t[1], &t[2], &t[3], &t[4], &r.BodySize, &r.TLSExpiresAt, &assertions, &browser); err != nil {
+			&t[0], &t[1], &t[2], &t[3], &t[4], &r.BodySize, &r.TLSExpiresAt, &assertions, &browser, &r.HasArtifacts); err != nil {
 			return nil, err
 		}
 		if len(browser) > 0 {

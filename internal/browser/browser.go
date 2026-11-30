@@ -22,6 +22,7 @@ import (
 
 	"github.com/chromedp/cdproto/browser"
 	"github.com/chromedp/cdproto/cdp"
+	"github.com/chromedp/cdproto/fetch"
 	"github.com/chromedp/cdproto/log"
 	"github.com/chromedp/cdproto/network"
 	"github.com/chromedp/cdproto/page"
@@ -154,6 +155,7 @@ const maxTracked = 10_000
 type reqInfo struct {
 	url, method string
 	frame       cdp.FrameID
+	loader      cdp.LoaderID
 	doc         bool
 	// matches records which failed-request filters the full URL matched
 	// (bit i: filters[i]), computed before the URL is clipped.
@@ -197,6 +199,54 @@ type collector struct {
 	consoleCount  int
 	failed        []check.FailedRequest
 	failedCount   int
+
+	log requestLog // kept with failed runs
+	// headerErr is set when the browser refused the check's headers.
+	headerErr error
+	// origins are the origins of the frames' current documents (this
+	// session's frames), for deciding which requests get the headers;
+	// mainCommitted is set once the run's navigation committed.
+	origins       map[cdp.FrameID]string
+	mainCommitted bool
+}
+
+// mayAddHeaders decides whether a paused request gets the check's headers.
+// It runs in event order (in the listener), so the frame's document is the
+// one that made the request: a later commit cannot change the decision.
+//
+// The request must go to the check's origin (own, as Chromium serializes
+// it) and be made by it:
+//   - the run's own navigation, until the main frame first commits (this
+//     covers its redirects);
+//   - otherwise only from a frame whose current document is of the own
+//     origin, navigations included. A page of another origin (e.g. after
+//     the check's page navigated away) can neither fetch the own origin nor
+//     submit a form to it with the secret headers attached.
+func (c *collector) mayAddHeaders(e *fetch.EventRequestPaused, own string) bool {
+	if own == "" || e.Request == nil || requestOrigin(e.Request.URL) != own {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if e.ResourceType == network.ResourceTypeDocument && e.FrameID == c.mainFrame && !c.mainCommitted {
+		return true
+	}
+	o, ok := c.origins[e.FrameID]
+	return ok && o == own
+}
+
+func (c *collector) headersRejected(err error) {
+	c.mu.Lock()
+	if c.headerErr == nil {
+		c.headerErr = err
+	}
+	c.mu.Unlock()
+}
+
+func (c *collector) headerError() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.headerErr
 }
 
 func newCollector(assertions []check.Assertion) *collector {
@@ -322,6 +372,10 @@ func (c *collector) handle(ev any) {
 		if e.Request == nil {
 			break
 		}
+		if e.RedirectResponse != nil {
+			c.log.response(e.RequestID, e.RedirectResponse.Status)
+		}
+		c.log.begin(e.RequestID, e.Request, e.Type)
 		doc := e.Type == network.ResourceTypeDocument
 		if doc && e.FrameID == c.mainFrame && e.LoaderID != "" {
 			// Main-frame documents are always recorded (navigations are
@@ -336,7 +390,7 @@ func (c *collector) handle(ev any) {
 			break
 		}
 		c.reqs[e.RequestID] = reqInfo{url: clipURL(e.Request.URL), method: clip(e.Request.Method, 16),
-			frame: e.FrameID, doc: doc, matches: c.urlMatches(e.Request.URL)}
+			frame: e.FrameID, loader: e.LoaderID, doc: doc, matches: c.urlMatches(e.Request.URL)}
 		if doc {
 			set := c.frameDocs[e.FrameID]
 			if set == nil {
@@ -350,6 +404,7 @@ func (c *collector) handle(ev any) {
 		if e.Response == nil {
 			break
 		}
+		c.log.response(e.RequestID, e.Response.Status)
 		if d := c.docs[e.LoaderID]; d != nil && e.Type == network.ResourceTypeDocument && e.FrameID == c.mainFrame {
 			d.status, d.url = int(e.Response.Status), clipURL(e.Response.URL)
 		}
@@ -363,10 +418,16 @@ func (c *collector) handle(ev any) {
 	case *network.EventLoadingFinished:
 		c.lastActivity = time.Now()
 		c.transfer += int64(e.EncodedDataLength)
+		c.log.finish(e.RequestID, int64(e.EncodedDataLength), "")
 		c.done(e.RequestID)
 	case *network.EventLoadingFailed:
 		c.lastActivity = time.Now()
 		r, known := c.reqs[e.RequestID]
+		if e.Canceled {
+			c.log.finish(e.RequestID, 0, "canceled")
+		} else {
+			c.log.finish(e.RequestID, 0, e.ErrorText)
+		}
 		if l, ok := c.docLoader[e.RequestID]; ok && !e.Canceled {
 			if d := c.docs[l]; d != nil {
 				d.errText = clipText(e.ErrorText)
@@ -377,6 +438,32 @@ func (c *collector) handle(ev any) {
 			c.addFailed(e.RequestID, check.FailedRequest{URL: r.url, Method: r.method, Type: string(e.Type), Error: e.ErrorText}, r.matches)
 		}
 		c.done(e.RequestID)
+	case *page.EventFrameNavigated:
+		if e.Frame != nil {
+			// Requests of the frame's previous documents may never report
+			// an end once it navigated: they are gone, not in flight.
+			// Their details stay until a terminal event, which may still
+			// come (a late failure is then reported and deduplicated).
+			for id, r := range c.reqs {
+				if r.frame == e.Frame.ID && r.loader != e.Frame.LoaderID && !r.doc {
+					delete(c.inflight, id)
+				}
+			}
+			if c.origins == nil {
+				c.origins = map[cdp.FrameID]string{}
+			}
+			// Chromium's own serialization of the document's origin; it is
+			// "null" (opaque) for sandboxed and data: frames, which then
+			// never count as the check's origin.
+			if o := e.Frame.SecurityOrigin; o != "" && o != "null" && len(c.origins) < maxTracked {
+				c.origins[e.Frame.ID] = o
+			} else {
+				delete(c.origins, e.Frame.ID)
+			}
+			if e.Frame.ID == c.mainFrame {
+				c.mainCommitted = true
+			}
+		}
 	case *page.EventFrameStoppedLoading:
 		// A frame's document may never report LoadingFinished to this
 		// session; the frame finishing ends it.
@@ -555,8 +642,8 @@ const stateScript = `async (selectors, maxText) => {
 // Status, timings and page state all describe the final main-frame
 // document: when the page navigates on its own (a client-side redirect),
 // the later document counts.
-func (r *Runner) Run(ctx context.Context, s *check.Spec) check.Result {
-	res := check.Result{CheckID: s.ID, StartedAt: time.Now().UTC()}
+func (r *Runner) Run(ctx context.Context, s *check.Spec) (res check.Result) {
+	res = check.Result{CheckID: s.ID, StartedAt: time.Now().UTC()}
 	cfg := s.Browser
 	if s.Type != check.TypeBrowser || cfg == nil {
 		res.Error = fmt.Sprintf("unsupported check type %q", s.Type)
@@ -602,10 +689,41 @@ func (r *Runner) Run(ctx context.Context, s *check.Spec) check.Result {
 		res.Error = "browser failed to start: " + err.Error()
 		return res
 	}
-	if err := newFrames(tab, col.handle).start(); err != nil {
+	// The check's origin as Chromium serializes it, for the headers.
+	var ownOrigin string
+	if len(cfg.Headers) > 0 {
+		if ownOrigin, err = canonicalOrigin(tab, cfg.URL); err != nil {
+			res.Error = "browser setup: " + err.Error()
+			return res
+		}
+	}
+	handle := func(ev any) {
+		// Only the tab session enables Fetch (for the check's headers), so
+		// paused requests always belong to it.
+		if e, ok := ev.(*fetch.EventRequestPaused); ok {
+			add := col.mayAddHeaders(e, ownOrigin)
+			go continueRequest(tab, e, add, cfg.Headers, col.headersRejected)
+			return
+		}
+		col.handle(ev)
+	}
+	if err := newFrames(tab, handle).start(); err != nil {
 		res.Error = "browser setup: " + err.Error()
 		return res
 	}
+	if len(cfg.Headers) > 0 {
+		if err := enableHeaders(tab); err != nil {
+			res.Error = "browser setup: " + err.Error()
+			return res
+		}
+	}
+	// A failed run keeps a screenshot and the request log (this runs
+	// before the deferred cancels above close the browser).
+	defer func() {
+		if !res.OK {
+			r.attachArtifacts(tab, col, &res)
+		}
+	}()
 
 	br := &check.BrowserResult{}
 	res.Browser = br
@@ -638,6 +756,9 @@ func (r *Runner) Run(ctx context.Context, s *check.Spec) check.Result {
 	defer cancelNav()
 	res.StartedAt = time.Now().UTC()
 	start := time.Now()
+	col.mu.Lock()
+	col.log.start = start
+	col.mu.Unlock()
 	resp, navErr := chromedp.RunResponse(navCtx, chromedp.Navigate(cfg.URL))
 	firstURL := cfg.URL
 	if resp != nil {
@@ -657,6 +778,10 @@ func (r *Runner) Run(ctx context.Context, s *check.Spec) check.Result {
 	if navErr != nil {
 		if blocked(append(col.docURLs(), firstURL)...) {
 			return setBlocked()
+		}
+		if herr := col.headerError(); herr != nil {
+			res.Error = "the browser refused the check's headers: " + herr.Error()
+			return res
 		}
 		res.StatusCode = statusOf(resp)
 		res.Error = describeNavError(navErr, navCtx, timeout)

@@ -121,12 +121,15 @@ func run() error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// Check the configuration before spending time on the browser.
+	if _, err := agent.New(cfg); err != nil {
+		fmt.Fprint(os.Stderr, usage)
+		return err
+	}
 	noSandbox, _ := strconv.ParseBool(config(file, "SIGNAL_BROWSER_NO_SANDBOX"))
 	cfg.Browser = setupBrowser(ctx, config(file, "SIGNAL_BROWSER"), noSandbox, allowPrivate)
-
 	a, err := agent.New(cfg)
 	if err != nil {
-		fmt.Fprint(os.Stderr, usage)
 		return err
 	}
 	return a.Run(ctx)

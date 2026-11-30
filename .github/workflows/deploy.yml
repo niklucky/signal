@@ -1,7 +1,9 @@
 name: Deploy
 
-# Deploys every merge to main once its images are published, and any tag on
-# demand (rollbacks: run it by hand with an older sha-xxxxxxx tag).
+# Deploys every merge to main once both CI and Images have passed for it,
+# and any tag on demand (rollbacks: run it by hand with an older
+# sha-xxxxxxx tag). Whichever of the two finishes last triggers the deploy;
+# re-running a failed CI run deploys once it passes.
 #
 # The host runs deploy/deploy.sh as the forced command of the deploy key:
 # the key can only deploy an image tag, which the script health-checks and
@@ -16,7 +18,7 @@ name: Deploy
 #   variables: DEPLOY_HOST, DEPLOY_USER
 on:
   workflow_run:
-    workflows: [Images]
+    workflows: [CI, Images]
     types: [completed]
     branches: [main]
   workflow_dispatch:
@@ -44,6 +46,7 @@ jobs:
           github.event.workflow_run.head_branch == 'main'))
     permissions:
       contents: read
+      actions: read # CI and Images results of the commit
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
     steps:
@@ -63,6 +66,17 @@ jobs:
               echo "tag=" >> "$GITHUB_OUTPUT"
               exit 0
             fi
+            # Both workflows must have passed for this commit; the other
+            # one's completion triggers the deploy if it is still running.
+            for wf in ci.yml images.yml; do
+              state=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$wf/runs?head_sha=$HEAD_SHA&event=push&per_page=1" \
+                --jq '.workflow_runs[0] | "\(.status) \(.conclusion)"')
+              if [[ "$state" != "completed success" ]]; then
+                echo "$wf for $HEAD_SHA is '$state'; not deploying"
+                echo "tag=" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            done
             tag="sha-${HEAD_SHA:0:7}" # docker/metadata-action's type=sha tag
           else
             tag=$INPUT_TAG

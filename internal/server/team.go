@@ -330,10 +330,19 @@ func (s *Server) optionalSession(r *http.Request) *store.Session {
 }
 
 func (s *Server) renderInvite(w http.ResponseWriter, r *http.Request, status int, d inviteData) {
-	// The link is a credential: keep it out of caches and referrers.
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Referrer-Policy", "no-referrer")
 	s.render(w, r, status, "invite", "Join "+d.Invite.OrgName, "", d)
+}
+
+// inviteHeaders applies to every response of an invite route, errors
+// included: the link is a credential, so it stays out of caches, and
+// referrers carry only the origin (not "no-referrer": form posts must keep
+// their Origin header, which cross-origin protection checks on plain HTTP).
+func inviteHeaders(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Referrer-Policy", "strict-origin")
+		next(w, r)
+	}
 }
 
 func (s *Server) handleInvitePage(w http.ResponseWriter, r *http.Request) {

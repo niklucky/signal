@@ -57,6 +57,21 @@ func (s *Store) ListMembers(ctx context.Context, orgID int64) ([]Member, error) 
 	return out, rows.Err()
 }
 
+// lockOrg serializes membership and invite changes of one org. Every
+// transaction that changes them takes it first, so they cannot deadlock
+// on rows locked in different orders.
+func lockOrg(ctx context.Context, tx pgx.Tx, orgID int64) error {
+	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('signal.org-members'), ($1 % 2147483647)::int)`, orgID)
+	return err
+}
+
+// revokeInvitesBy deletes the open invites a user created in an org (when
+// they lose the owner role there, their invites must not let anyone in).
+func revokeInvitesBy(ctx context.Context, tx pgx.Tx, orgID, userID int64) error {
+	_, err := tx.Exec(ctx, `DELETE FROM invites WHERE org_id = $1 AND created_by = $2 AND accepted_at IS NULL`, orgID, userID)
+	return err
+}
+
 // lockOwners locks an org's owner memberships (serializing changes that
 // could remove the last owner) and returns how many there are.
 func lockOwners(ctx context.Context, tx pgx.Tx, orgID int64) (int, error) {
@@ -97,6 +112,9 @@ func (s *Store) SetMemberRole(ctx context.Context, orgID, actorID, userID int64,
 		return errors.New("unknown role")
 	}
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if err := lockOrg(ctx, tx, orgID); err != nil {
+			return err
+		}
 		owners, err := lockOwners(ctx, tx, orgID)
 		if err != nil {
 			return err
@@ -111,6 +129,11 @@ func (s *Store) SetMemberRole(ctx context.Context, orgID, actorID, userID int64,
 		if cur == RoleOwner && role != RoleOwner && owners <= 1 {
 			return ErrLastOwner
 		}
+		if cur == RoleOwner && role != RoleOwner {
+			if err := revokeInvitesBy(ctx, tx, orgID, userID); err != nil {
+				return err
+			}
+		}
 		_, err = tx.Exec(ctx, `UPDATE memberships SET role = $3 WHERE org_id = $1 AND user_id = $2`, orgID, userID, role)
 		return err
 	})
@@ -121,6 +144,9 @@ func (s *Store) SetMemberRole(ctx context.Context, orgID, actorID, userID int64,
 // owner cannot be removed.
 func (s *Store) RemoveMember(ctx context.Context, orgID, actorID, userID int64) error {
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if err := lockOrg(ctx, tx, orgID); err != nil {
+			return err
+		}
 		owners, err := lockOwners(ctx, tx, orgID)
 		if err != nil {
 			return err
@@ -136,6 +162,9 @@ func (s *Store) RemoveMember(ctx context.Context, orgID, actorID, userID int64) 
 		}
 		if cur == RoleOwner && owners <= 1 {
 			return ErrLastOwner
+		}
+		if err := revokeInvitesBy(ctx, tx, orgID, userID); err != nil {
+			return err
 		}
 		if _, err := tx.Exec(ctx, `DELETE FROM memberships WHERE org_id = $1 AND user_id = $2`, orgID, userID); err != nil {
 			return err
@@ -258,6 +287,9 @@ const MaxPendingInvites = 50
 func (s *Store) CreateInvite(ctx context.Context, orgID, createdBy int64, note, role string, tokenHash []byte, expires time.Time) (Invite, error) {
 	var inv Invite
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if err := lockOrg(ctx, tx, orgID); err != nil {
+			return err
+		}
 		if createdBy != 0 {
 			if err := requireActingOwner(ctx, tx, orgID, createdBy); err != nil {
 				return err
@@ -300,6 +332,9 @@ func (s *Store) ListInvites(ctx context.Context, orgID int64) ([]Invite, error) 
 // RevokeInvite deletes an open invite of orgID on behalf of actorID.
 func (s *Store) RevokeInvite(ctx context.Context, orgID, actorID, id int64) error {
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if err := lockOrg(ctx, tx, orgID); err != nil {
+			return err
+		}
 		if err := requireActingOwner(ctx, tx, orgID, actorID); err != nil {
 			return err
 		}
@@ -317,7 +352,9 @@ func (s *Store) InviteByToken(ctx context.Context, tokenHash []byte) (Invite, er
 	err := s.pool.QueryRow(ctx, `
 		SELECT i.id, i.org_id, o.name, i.note, i.role, i.expires_at, i.created_at
 		FROM invites i JOIN orgs o ON o.id = i.org_id
-		WHERE i.token_hash = $1 AND i.accepted_at IS NULL AND i.expires_at > now()`, tokenHash).
+		WHERE i.token_hash = $1 AND i.accepted_at IS NULL AND i.expires_at > now()
+		  AND (i.created_by IS NULL OR EXISTS (SELECT 1 FROM memberships m
+		        WHERE m.org_id = i.org_id AND m.user_id = i.created_by AND m.role = 'owner'))`, tokenHash).
 		Scan(&i.ID, &i.OrgID, &i.OrgName, &i.Note, &i.Role, &i.ExpiresAt, &i.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return i, ErrInviteInvalid
@@ -329,10 +366,27 @@ func (s *Store) InviteByToken(ctx context.Context, tokenHash []byte) (Invite, er
 // (an existing membership keeps its role, unless the invite makes it an
 // owner).
 func useInvite(ctx context.Context, tx pgx.Tx, tokenHash []byte, userID int64) (Org, error) {
+	// Find the org without locking, take the org lock (the same order as
+	// every other membership change), then lock and re-check the invite.
+	var orgID int64
+	err := tx.QueryRow(ctx, `SELECT org_id FROM invites WHERE token_hash = $1`, tokenHash).Scan(&orgID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Org{}, ErrInviteInvalid
+	}
+	if err != nil {
+		return Org{}, err
+	}
+	if err := lockOrg(ctx, tx, orgID); err != nil {
+		return Org{}, err
+	}
 	var inv Invite
-	err := tx.QueryRow(ctx, `
+	// An invite works only while its creator is still an owner (invites
+	// from the operator's CLI have no creator).
+	err = tx.QueryRow(ctx, `
 		SELECT i.id, i.org_id, o.name, i.role FROM invites i JOIN orgs o ON o.id = i.org_id
 		WHERE i.token_hash = $1 AND i.accepted_at IS NULL AND i.expires_at > now()
+		  AND (i.created_by IS NULL OR EXISTS (SELECT 1 FROM memberships m
+		        WHERE m.org_id = i.org_id AND m.user_id = i.created_by AND m.role = 'owner'))
 		FOR UPDATE OF i`, tokenHash).Scan(&inv.ID, &inv.OrgID, &inv.OrgName, &inv.Role)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Org{}, ErrInviteInvalid

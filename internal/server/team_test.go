@@ -351,3 +351,81 @@ func TestAccountEdgeCases(t *testing.T) {
 		t.Fatalf("password guesses not limited: %d", last)
 	}
 }
+
+func TestInvitesOfFormerOwners(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	alice, org := e.user(t, "alice@example.com")
+	bob, _ := e.user(t, "bob@example.com")
+	aliceUser, _ := e.st.UserByEmail(ctx, "alice@example.com")
+	bobUser, _ := e.st.UserByEmail(ctx, "bob@example.com")
+
+	// Bob becomes an owner of alice's org.
+	link := createInvite(t, e, alice, org, "owner")
+	postForm(t, bob, e.srv.URL+link+"/accept", nil)
+
+	// Alice prepares an owner invite, then bob removes her: her invite
+	// must not let her (or anyone) back in.
+	stash := createInvite(t, e, alice, org, "owner")
+	if err := e.st.RemoveMember(ctx, org.ID, bobUser.ID, aliceUser.ID); err != nil {
+		t.Fatal(err)
+	}
+	if code, _ := get(t, newClient(t), e.srv.URL+stash); code != http.StatusNotFound {
+		t.Fatalf("a removed owner's invite still works: %d", code)
+	}
+	resp, _ := postForm(t, newClient(t), e.srv.URL+stash+"/signin", url.Values{"email": {"alice@example.com"}, "password": {"correct horse battery"}})
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("removed owner signed back in through her own invite: %d", resp.StatusCode)
+	}
+
+	// A demoted owner's open invites stop working as well.
+	carol, _ := e.user(t, "carol@example.com")
+	carolUser, _ := e.st.UserByEmail(ctx, "carol@example.com")
+	postForm(t, carol, e.srv.URL+createInvite(t, e, bob, org, "owner")+"/accept", nil)
+	carolOrgs, _ := e.st.ListUserOrgs(ctx, carolUser.ID)
+	for _, o := range carolOrgs {
+		if o.Org.ID == org.ID {
+			postForm(t, carol, e.srv.URL+"/orgs/"+itoa(org.ID)+"/switch", nil)
+		}
+	}
+	carolLink := createInvite(t, e, carol, org, "member")
+	if err := e.st.SetMemberRole(ctx, org.ID, bobUser.ID, carolUser.ID, store.RoleMember); err != nil {
+		t.Fatal(err)
+	}
+	if code, _ := get(t, newClient(t), e.srv.URL+carolLink); code != http.StatusNotFound {
+		t.Fatalf("a demoted owner's invite still works: %d", code)
+	}
+
+	// Invite responses (errors too) keep the link out of caches and
+	// referrers, while same-origin posts keep their Origin header.
+	resp, err := http.Get(e.srv.URL + "/invite/sig_invite_unknown")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.Header.Get("Referrer-Policy") != "strict-origin" || resp.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("invite error headers: %v", resp.Header)
+	}
+
+	// Revoking and accepting the same invite at once never errors out.
+	for i := range 10 {
+		token := secret.NewToken(server.InviteTokenPrefix)
+		inv, err := e.st.CreateInvite(ctx, org.ID, bobUser.ID, "", store.RoleMember, secret.HashToken(token), time.Now().Add(time.Hour))
+		if err != nil {
+			t.Fatal(err)
+		}
+		u, _, err := e.st.CreateUserWithOrg(ctx, "u"+strconv.Itoa(i)+"@example.com", "x", "o")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		var revokeErr, acceptErr error
+		wg.Add(2)
+		go func() { defer wg.Done(); revokeErr = e.st.RevokeInvite(ctx, org.ID, bobUser.ID, inv.ID) }()
+		go func() { defer wg.Done(); _, acceptErr = e.st.AcceptInvite(ctx, secret.HashToken(token), u.ID) }()
+		wg.Wait()
+		if (revokeErr != nil && revokeErr != store.ErrNotFound) || (acceptErr != nil && acceptErr != store.ErrInviteInvalid) {
+			t.Fatalf("revoke/accept race: %v / %v", revokeErr, acceptErr)
+		}
+	}
+}

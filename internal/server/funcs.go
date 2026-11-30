@@ -17,6 +17,12 @@ var opLabels = map[string]string{
 	check.SourceStatusCode: "status code", check.SourceResponseTime: "response time (ms)",
 	check.SourceHeader: "header", check.SourceBody: "body", check.SourceJSON: "JSON path",
 	check.SourceJSONSchema: "JSON schema",
+	check.OpNotBlank:       "is not blank",
+	check.SourceTitle:      "page title", check.SourceText: "page text", check.SourceSelector: "element (CSS)",
+	check.SourceFinalURL: "final URL", check.SourcePage: "page", check.SourceJSErrors: "JS errors",
+	check.SourceConsoleErrors: "console errors", check.SourceFailedRequests: "failed requests",
+	check.SourceLCP: "LCP (ms)", check.SourceFCP: "FCP (ms)", check.SourceCLS: "CLS",
+	check.WaitLoad: "load event", check.WaitNetworkIdle: "network idle (no requests for 500 ms)",
 }
 
 type assertionRowData struct {
@@ -32,8 +38,17 @@ var templateFuncs = template.FuncMap{
 		}
 		return s
 	},
-	"assertionRow": func(a check.Assertion) assertionRowData {
+	"assertionRow": func(a check.Assertion, typ string) assertionRowData {
+		if typ == check.TypeBrowser {
+			return assertionRowData{A: a, Sources: check.BrowserSources(), Ops: check.BrowserOpsFor(a.Source)}
+		}
 		return assertionRowData{A: a, Sources: check.Sources(), Ops: check.OpsFor(a.Source)}
+	},
+	"cls": func(v *float64) string {
+		if v == nil {
+			return "–"
+		}
+		return fmt.Sprintf("%.3f", *v)
 	},
 	"ms":   formatMS,
 	"join": strings.Join,

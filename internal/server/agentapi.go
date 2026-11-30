@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -84,6 +85,20 @@ func clip(s string, n int) string {
 	return s
 }
 
+// parseCapabilities returns the known capabilities in an agent's
+// X-Signal-Agent-Capabilities header (comma-separated), sorted.
+func parseCapabilities(h string) []string {
+	var out []string
+	for c := range strings.SplitSeq(h, ",") {
+		c = strings.ToLower(strings.TrimSpace(c))
+		if c == check.CapabilityBrowser && !slices.Contains(out, c) {
+			out = append(out, c)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
 // plausibleNumbers rejects results whose numbers would fail to encode
 // (int4 status code) or turn into Infinity in real columns and charts.
 func plausibleNumbers(r *check.Result) bool {
@@ -96,7 +111,56 @@ func plausibleNumbers(r *check.Result) bool {
 			return false
 		}
 	}
+	if b := r.Browser; b != nil {
+		for _, v := range []float64{b.DOMContentLoadedMS, b.LoadMS, deref(b.FCPMS), deref(b.LCPMS)} {
+			if math.IsNaN(v) || v < 0 || v > maxMS {
+				return false
+			}
+		}
+		if cls := deref(b.CLS); math.IsNaN(cls) || cls < 0 || cls > 1000 {
+			return false
+		}
+		if b.Requests < 0 || b.TransferBytes < 0 || b.TextLength < 0 ||
+			b.JSErrorCount < 0 || b.ConsoleErrorCount < 0 || b.FailedRequestCount < 0 {
+			return false
+		}
+	}
 	return true
+}
+
+func deref(v *float64) float64 {
+	if v == nil {
+		return 0
+	}
+	return *v
+}
+
+// sanitizeBrowser bounds what a browser result stores.
+func sanitizeBrowser(b *check.BrowserResult) {
+	b.FinalURL = clip(b.FinalURL, 1000)
+	b.Title = clip(b.Title, 500)
+	b.JSErrors = sanitizeMessages(b.JSErrors)
+	b.ConsoleErrors = sanitizeMessages(b.ConsoleErrors)
+	if len(b.FailedRequests) > check.MaxPageMessages {
+		b.FailedRequests = b.FailedRequests[:check.MaxPageMessages]
+	}
+	for i := range b.FailedRequests {
+		f := &b.FailedRequests[i]
+		f.URL, f.Method, f.Type, f.Error = clip(f.URL, 1000), clip(f.Method, 16), clip(f.Type, 32), clip(f.Error, 200)
+		if f.Status < 0 || f.Status > 999 {
+			f.Status = 0
+		}
+	}
+}
+
+func sanitizeMessages(ms []check.PageMessage) []check.PageMessage {
+	if len(ms) > check.MaxPageMessages {
+		ms = ms[:check.MaxPageMessages]
+	}
+	for i := range ms {
+		ms[i].Text, ms[i].URL = clip(ms[i].Text, 1000), clip(ms[i].URL, 1000)
+	}
+	return ms
 }
 
 // handleAgentChecks serves an agent's assigned checks.
@@ -110,7 +174,10 @@ func plausibleNumbers(r *check.Result) bool {
 func (s *Server) handleAgentChecks(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	a := agentFrom(ctx)
-	if err := s.store.TouchAgent(ctx, a.ID, clip(r.Header.Get("X-Signal-Agent-Version"), 64), clip(r.Header.Get("X-Signal-Agent-Hostname"), 255)); err != nil {
+	// Assign by what the agent says it can run now: an agent restarted
+	// without a working browser drops its browser checks on the next poll.
+	a.Capabilities = parseCapabilities(r.Header.Get("X-Signal-Agent-Capabilities"))
+	if err := s.store.TouchAgent(ctx, a.ID, clip(r.Header.Get("X-Signal-Agent-Version"), 64), clip(r.Header.Get("X-Signal-Agent-Hostname"), 255), a.Capabilities); err != nil {
 		s.serverError(w, r, err)
 		return
 	}
@@ -164,13 +231,16 @@ func (s *Server) handleAgentChecks(w http.ResponseWriter, r *http.Request) {
 				return false
 			}
 			seen++
-			cfg, err := s.decryptHeaders(c.Config)
-			if err != nil {
-				slog.Error("skipping check with undecryptable secret", "check_id", c.ID, "err", err)
-				lastID = c.ID
-				return true
+			spec := c.Spec()
+			if spec.HTTP != nil {
+				cfg, err := s.decryptHeaders(*spec.HTTP)
+				if err != nil {
+					slog.Error("skipping check with undecryptable secret", "check_id", c.ID, "err", err)
+					lastID = c.ID
+					return true
+				}
+				spec.HTTP = &cfg
 			}
-			spec := check.Spec{ID: c.ID, Type: c.Type, IntervalSeconds: c.IntervalSeconds, TimeoutMS: c.TimeoutMS, HTTP: &cfg}
 			if paged {
 				b, _ := json.Marshal(spec)
 				// Check the budget before adding, so a page never exceeds
@@ -241,6 +311,9 @@ func (s *Server) handleAgentResults(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		res.Error = clip(res.Error, maxErrorLen)
+		if res.Browser != nil {
+			sanitizeBrowser(res.Browser)
+		}
 		res.RunID = clip(res.RunID, 64)
 		if len(res.Assertions) > maxAssertionResults {
 			res.Assertions = res.Assertions[:maxAssertionResults]

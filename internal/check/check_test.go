@@ -3,6 +3,8 @@ package check
 import (
 	"context"
 	"crypto/x509"
+	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -303,7 +305,7 @@ func TestSaveOnlyLimits(t *testing.T) {
 		t.Fatal("expected save-time value limit")
 	}
 	// Unchanged assertions from the saved version are exempt.
-	if err := s.ValidateForSave(s.HTTP); err != nil {
+	if err := s.ValidateForSave(s); err != nil {
 		t.Fatalf("unchanged legacy assertion should not block saving: %v", err)
 	}
 	big := strings.Repeat("v", MaxHeaderValue+1)
@@ -312,7 +314,7 @@ func TestSaveOnlyLimits(t *testing.T) {
 	if err := h.ValidateForSave(nil); err == nil {
 		t.Fatal("expected header value limit")
 	}
-	if err := h.ValidateForSave(h.HTTP); err != nil {
+	if err := h.ValidateForSave(h); err != nil {
 		t.Fatalf("unchanged header should be exempt: %v", err)
 	}
 	h.HTTP.Headers[0].Secret = true // ciphertext: measured by the caller instead
@@ -375,5 +377,48 @@ func TestRedirectPhasesConsistent(t *testing.T) {
 	}
 	if phases := tm.DNSMS + tm.ConnectMS + tm.TLSMS; phases > tm.TTFBMS+0.5 || tm.TTFBMS > tm.TotalMS+0.5 {
 		t.Fatalf("inconsistent phases: %+v", tm)
+	}
+}
+
+func TestAllowedTargetRefusesHostAddresses(t *testing.T) {
+	as, err := net.InterfaceAddrs()
+	if err != nil || len(as) == 0 {
+		t.Skip("no interface addresses")
+	}
+	for _, a := range as {
+		p, err := netip.ParsePrefix(a.String())
+		if err != nil {
+			continue
+		}
+		if !isHostAddr(p.Addr()) || AllowedTarget(p.Addr()) {
+			t.Errorf("own address %s allowed", p.Addr())
+		}
+	}
+	if isHostAddr(netip.MustParseAddr("8.8.8.8")) {
+		t.Error("8.8.8.8 reported as a host address")
+	}
+	if !AllowedTarget(netip.MustParseAddr("8.8.8.8")) {
+		t.Error("public address refused")
+	}
+}
+
+func TestGuardedDialRefusesLocalDelivery(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			c.Close()
+		}
+	}()
+	_, err = GuardedDial(context.Background(), &net.Dialer{}, "tcp", ln.Addr().String())
+	if !errors.Is(err, ErrPrivateTarget) {
+		t.Fatalf("locally delivered connection allowed: %v", err)
 	}
 }

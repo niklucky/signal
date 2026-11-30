@@ -1,7 +1,7 @@
 {{define "content"}}
 {{$f := .Data.Form}}
 <div class="page-head">
-  <h2>{{if $f.ID}}Edit check{{else}}New check{{end}}</h2>
+  <h2>{{if $f.ID}}Edit check{{else if eq $f.Type "browser"}}New browser check{{else}}New API check{{end}}</h2>
   {{if $f.ID}}<a href="/checks/{{$f.ID}}" class="secondary">Cancel</a>{{else}}<a href="/" class="secondary">Cancel</a>{{end}}
 </div>
 {{if $f.Errors}}
@@ -9,22 +9,36 @@
   <ul>{{range $f.Errors}}<li>{{.}}</li>{{end}}</ul>
 </div>
 {{end}}
-<form method="post" action="{{if $f.ID}}/checks/{{$f.ID}}{{else}}/checks{{end}}" id="check-form" data-source-ops="{{.Data.SourceOpsJSON}}">
-  <label>Name <input name="name" value="{{$f.Name}}" required maxlength="200" placeholder="Production API health"></label>
+{{if .Data.NoBrowserAgents}}
+<p class="notice">No agent can run browser checks yet. Start an agent with Chromium installed and <code>SIGNAL_BROWSER=auto</code>; until then this check stays pending.</p>
+{{end}}
+<form method="post" action="{{if $f.ID}}/checks/{{$f.ID}}{{else}}/checks{{end}}" id="check-form" data-source-ops="{{.Data.SourceOpsJSON}}" data-type="{{$f.Type}}">
+  {{if not $f.ID}}<input type="hidden" name="type" value="{{$f.Type}}">{{end}}
+  <label>Name <input name="name" value="{{$f.Name}}" required maxlength="200" placeholder="{{if eq $f.Type "browser"}}Shop home page{{else}}Production API health{{end}}"></label>
 
+  {{if eq $f.Type "browser"}}
+  <label>Page URL <input name="url" type="url" value="{{$f.URL}}" required placeholder="https://shop.example.com/"></label>
+  <div class="grid">
+    <label>Loaded when
+      <select name="wait_until">{{range .Data.WaitConditions}}<option value="{{.}}"{{if or (eq . $f.WaitUntil) (and (eq . "load") (eq $f.WaitUntil ""))}} selected{{end}}>{{label .}}</option>{{end}}</select>
+    </label>
+    <label>…and this element is visible (optional) <input name="wait_for_selector" value="{{$f.WaitForSelector}}" placeholder="#app .product-list" class="mono"></label>
+  </div>
+  {{else}}
   <div class="grid url-row">
     <label>Method
       <select name="method">{{range .Data.Methods}}<option{{if eq . $f.Method}} selected{{end}}>{{.}}</option>{{end}}</select>
     </label>
     <label>URL <input name="url" type="url" value="{{$f.URL}}" required placeholder="https://api.example.com/health"></label>
   </div>
+  {{end}}
 
   <div class="grid">
     <label>Interval (seconds) <input name="interval_seconds" type="number" min="{{.Data.MinInterval}}" max="86400" value="{{$f.IntervalSeconds}}" required></label>
     <label>Timeout (ms) <input name="timeout_ms" type="number" min="{{.Data.MinTimeout}}" max="{{.Data.MaxTimeout}}" value="{{$f.TimeoutMS}}" required></label>
   </div>
   <fieldset>
-    <label><input type="checkbox" name="follow_redirects" value="1"{{if $f.FollowRedirects}} checked{{end}}> Follow redirects</label>
+    {{if ne $f.Type "browser"}}<label><input type="checkbox" name="follow_redirects" value="1"{{if $f.FollowRedirects}} checked{{end}}> Follow redirects</label>{{end}}
     <label><input type="checkbox" name="enabled" value="1"{{if $f.Enabled}} checked{{end}}> Enabled</label>
   </fieldset>
 
@@ -40,6 +54,7 @@
   <p class="muted small">Runs from every available agent. Give agents a region to choose where checks run from.</p>
   {{end}}
 
+  {{if ne $f.Type "browser"}}
   <h4>Headers</h4>
   <p class="muted small">Mark credentials as <em>secret</em>: they are encrypted at rest and never shown again. Agents receive them to make the request.</p>
   <div id="headers" class="rows">
@@ -49,13 +64,22 @@
 
   <h4>Request body</h4>
   <textarea name="body" rows="3" class="mono" placeholder='{"ping": true}'>{{$f.Body}}</textarea>
+  {{end}}
 
   <h4>Assertions</h4>
+  {{if eq $f.Type "browser"}}
+  <p class="muted small">All assertions must pass. Without a status code assertion, a page status below 400 passes.
+    <em>Element</em> takes a CSS selector and compares the element's visible text. JS errors, console errors and failed
+    requests (failed or HTTP 4xx/5xx subresources) can be limited to messages or URLs matching a regular expression,
+    e.g. <code>^https://shop\.example\.com/</code> to ignore third parties.
+    LCP and FCP are in milliseconds; CLS is unitless (good: below 0.1).</p>
+  {{else}}
   <p class="muted small">All assertions must pass. Without a status code assertion, any status below 400 passes.
     JSON paths use <a href="https://github.com/tidwall/gjson/blob/master/SYNTAX.md" target="_blank" rel="noopener">gjson syntax</a>
     (e.g. <code>data.items.#</code>, <code>user.name</code>). Status code <em>in</em> accepts lists like <code>200-299,304</code>.</p>
+  {{end}}
   <div id="assertions" class="rows">
-    {{range $f.Assertions}}{{template "assertion-row" (assertionRow .)}}{{end}}
+    {{range $f.Assertions}}{{template "assertion-row" (assertionRow . $f.Type)}}{{end}}
   </div>
   <button type="button" class="outline small-btn" data-add="assertions">Add assertion</button>
 
@@ -64,7 +88,7 @@
 </form>
 
 <template id="tpl-headers">{{template "header-row" .Data.EmptyHeader}}</template>
-<template id="tpl-assertions">{{template "assertion-row" (assertionRow .Data.EmptyAssertion)}}</template>
+<template id="tpl-assertions">{{template "assertion-row" (assertionRow .Data.EmptyAssertion .Data.Form.Type)}}</template>
 {{end}}
 
 {{define "header-row"}}

@@ -32,7 +32,7 @@
 
 <div class="overflow-auto">
 <table class="striped">
-  <thead><tr><th>Name</th><th>Region</th><th>Scope</th><th>Status</th><th>Host</th><th>Version</th><th></th></tr></thead>
+  <thead><tr><th>Name</th><th>Region</th><th>Scope</th><th>Status</th><th>Host</th><th>Version</th><th>Checks</th><th></th></tr></thead>
   <tbody>
   {{range .Data.Agents}}
   <tr>
@@ -43,6 +43,7 @@
       <br><span class="muted small">{{agop .LastSeenAt}}</span></td>
     <td class="small mono">{{.Hostname}}</td>
     <td class="small mono">{{.Version}}</td>
+    <td class="small">API{{if .Can "browser"}} · browser{{end}}</td>
     <td>{{if not .Shared}}
       <form method="post" action="/agents/{{.ID}}/delete" class="inline" data-confirm="Delete agent {{.Name}}? It will stop running checks.">
         <button type="submit" class="outline danger small-btn">Delete</button>

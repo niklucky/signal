@@ -66,21 +66,29 @@ func (e *ValidationError) Error() string { return strings.Join(e.Problems, "; ")
 // Validate checks a spec for problems a user can fix.
 func (s *Spec) Validate() error {
 	var p []string
-	if s.Type != TypeHTTP {
-		p = append(p, fmt.Sprintf("unsupported check type %q", s.Type))
-	}
-	if s.IntervalSeconds < MinIntervalSeconds || s.IntervalSeconds > MaxIntervalSeconds {
-		p = append(p, fmt.Sprintf("interval must be between %d and %d seconds", MinIntervalSeconds, MaxIntervalSeconds))
-	}
-	if s.TimeoutMS < MinTimeoutMS || s.TimeoutMS > MaxTimeoutMS {
-		p = append(p, fmt.Sprintf("timeout must be between %d and %d ms", MinTimeoutMS, MaxTimeoutMS))
-	}
-	if s.Type == TypeHTTP {
+	minInterval := MinIntervalSeconds
+	switch s.Type {
+	case TypeHTTP:
 		if s.HTTP == nil {
 			p = append(p, "missing HTTP configuration")
 		} else {
 			p = append(p, s.HTTP.problems()...)
 		}
+	case TypeBrowser:
+		minInterval = MinBrowserIntervalSeconds
+		if s.Browser == nil {
+			p = append(p, "missing browser configuration")
+		} else {
+			p = append(p, s.Browser.problems()...)
+		}
+	default:
+		p = append(p, fmt.Sprintf("unsupported check type %q", s.Type))
+	}
+	if s.IntervalSeconds < minInterval || s.IntervalSeconds > MaxIntervalSeconds {
+		p = append(p, fmt.Sprintf("interval must be between %d and %d seconds", minInterval, MaxIntervalSeconds))
+	}
+	if s.TimeoutMS < MinTimeoutMS || s.TimeoutMS > MaxTimeoutMS {
+		p = append(p, fmt.Sprintf("timeout must be between %d and %d ms", MinTimeoutMS, MaxTimeoutMS))
 	}
 	if len(p) > 0 {
 		return &ValidationError{Problems: p}
@@ -91,11 +99,11 @@ func (s *Spec) Validate() error {
 // ValidateForSave applies Validate plus limits that only apply when a check
 // is created or edited. Agents use Validate alone, so tightening these limits
 // later never stops already-saved checks from running. Headers and
-// assertions identical to ones in previous (the saved version, may be nil)
+// assertions identical to ones in previous (the saved spec, may be nil)
 // are exempt, so unrelated edits to an older check still save. Secret header
 // values are not measured here: they are encrypted at this point, and the
 // caller checks the plaintext length before encrypting.
-func (s *Spec) ValidateForSave(previous *HTTPConfig) error {
+func (s *Spec) ValidateForSave(previous *Spec) error {
 	err := s.Validate()
 	var p []string
 	var ve *ValidationError
@@ -104,29 +112,39 @@ func (s *Spec) ValidateForSave(previous *HTTPConfig) error {
 	} else if err != nil {
 		return err
 	}
-	var prev HTTPConfig
+	var prev Spec
 	if previous != nil {
 		prev = *previous
 	}
+	var prevHeaders []Header
+	var assertions, prevAssertions []Assertion
+	if prev.HTTP != nil {
+		prevHeaders, prevAssertions = prev.HTTP.Headers, prev.HTTP.Assertions
+	} else if prev.Browser != nil {
+		prevAssertions = prev.Browser.Assertions
+	}
 	if s.HTTP != nil {
+		assertions = s.HTTP.Assertions
 		for _, h := range s.HTTP.Headers {
-			if h.Secret || slices.Contains(prev.Headers, h) {
+			if h.Secret || slices.Contains(prevHeaders, h) {
 				continue
 			}
 			if len(h.Value) > MaxHeaderValue {
 				p = append(p, fmt.Sprintf("value of header %s exceeds %d bytes", h.Name, MaxHeaderValue))
 			}
 		}
-		for i, a := range s.HTTP.Assertions {
-			if slices.Contains(prev.Assertions, a) {
-				continue
-			}
-			if a.Source != SourceJSONSchema && len(a.Value) > MaxAssertionValue {
-				p = append(p, fmt.Sprintf("assertion %d: value exceeds %d bytes", i+1, MaxAssertionValue))
-			}
-			if len(a.Path) > MaxAssertionPath {
-				p = append(p, fmt.Sprintf("assertion %d: path exceeds %d bytes", i+1, MaxAssertionPath))
-			}
+	} else if s.Browser != nil {
+		assertions = s.Browser.Assertions
+	}
+	for i, a := range assertions {
+		if slices.Contains(prevAssertions, a) {
+			continue
+		}
+		if a.Source != SourceJSONSchema && len(a.Value) > MaxAssertionValue {
+			p = append(p, fmt.Sprintf("assertion %d: value exceeds %d bytes", i+1, MaxAssertionValue))
+		}
+		if len(a.Path) > MaxAssertionPath {
+			p = append(p, fmt.Sprintf("assertion %d: path exceeds %d bytes", i+1, MaxAssertionPath))
 		}
 	}
 	if len(p) > 0 {

@@ -23,6 +23,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/niklucky/signal/internal/browser"
 	"github.com/niklucky/signal/internal/check"
 )
 
@@ -35,6 +36,11 @@ type Config struct {
 	Hostname     string
 	// Concurrency caps simultaneously running checks.
 	Concurrency int
+	// Browser runs browser checks; nil means this agent cannot run them
+	// (the server then assigns it none).
+	Browser *browser.Runner
+	// BrowserConcurrency caps simultaneously running browser checks.
+	BrowserConcurrency int
 }
 
 // Tunables (variables so tests can shorten them).
@@ -57,6 +63,7 @@ type Agent struct {
 	client  *http.Client
 	runOpts check.RunOptions
 	sem     chan struct{}
+	bsem    chan struct{}
 	results chan check.Result
 
 	etag      string
@@ -87,6 +94,9 @@ func New(cfg Config) (*Agent, error) {
 	if cfg.Concurrency <= 0 {
 		cfg.Concurrency = 32
 	}
+	if cfg.BrowserConcurrency <= 0 {
+		cfg.BrowserConcurrency = 2
+	}
 	ua := "signal-agent/" + cfg.Version + " (+https://github.com/niklucky/signal)"
 	return &Agent{
 		cfg:       cfg,
@@ -94,6 +104,7 @@ func New(cfg Config) (*Agent, error) {
 		client:    &http.Client{Timeout: 30 * time.Second},
 		runOpts:   check.RunOptions{AllowPrivate: cfg.AllowPrivate, UserAgent: ua},
 		sem:       make(chan struct{}, cfg.Concurrency),
+		bsem:      make(chan struct{}, cfg.BrowserConcurrency),
 		results:   make(chan check.Result, 1000),
 		pollEvery: defaultPollInterval,
 		jobs:      map[int64]*job{},
@@ -109,7 +120,8 @@ func (a *Agent) Run(ctx context.Context) error {
 		a.sender()
 	}()
 
-	slog.Info("agent started", "server", a.base.String(), "allow_private_targets", a.cfg.AllowPrivate)
+	slog.Info("agent started", "server", a.base.String(), "allow_private_targets", a.cfg.AllowPrivate,
+		"browser_checks", a.cfg.Browser != nil)
 	backoff := time.Duration(0)
 	for {
 		if err := a.poll(ctx); err != nil {
@@ -155,6 +167,9 @@ func (a *Agent) newRequest(ctx context.Context, method, path string, body io.Rea
 	req.Header.Set("User-Agent", a.runOpts.UserAgent)
 	req.Header.Set("X-Signal-Agent-Version", a.cfg.Version)
 	req.Header.Set("X-Signal-Agent-Hostname", a.cfg.Hostname)
+	if a.cfg.Browser != nil {
+		req.Header.Set("X-Signal-Agent-Capabilities", check.CapabilityBrowser)
+	}
 	return req, nil
 }
 
@@ -280,6 +295,10 @@ func (a *Agent) reconcile(ctx context.Context, specs []check.Spec) {
 			slog.Warn("ignoring invalid check", "check_id", s.ID, "err", err)
 			continue
 		}
+		if s.Type == check.TypeBrowser && a.cfg.Browser == nil {
+			slog.Warn("ignoring browser check: browser checks are disabled on this agent", "check_id", s.ID)
+			continue
+		}
 		b, _ := json.Marshal(s)
 		want[s.ID] = s
 		keys[s.ID] = string(b)
@@ -323,14 +342,23 @@ func (a *Agent) runJob(ctx context.Context, s check.Spec) {
 		}
 		timer.Reset(interval)
 
+		sem := a.sem
+		if s.Type == check.TypeBrowser {
+			sem = a.bsem
+		}
 		select {
-		case a.sem <- struct{}{}:
+		case sem <- struct{}{}:
 		case <-ctx.Done():
 			return
 		}
-		res := check.Run(ctx, &s, a.runOpts)
+		var res check.Result
+		if s.Type == check.TypeBrowser {
+			res = a.cfg.Browser.Run(ctx, &s)
+		} else {
+			res = check.Run(ctx, &s, a.runOpts)
+		}
 		res.RunID = newRunID()
-		<-a.sem
+		<-sem
 		if ctx.Err() != nil {
 			return // check removed or agent stopping: the result is meaningless
 		}

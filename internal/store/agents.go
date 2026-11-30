@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"slices"
 	"time"
 )
 
@@ -16,16 +17,22 @@ type Agent struct {
 	Hostname   string
 	LastSeenAt *time.Time
 	CreatedAt  time.Time
+	// Capabilities the agent advertised on its last check-in, e.g.
+	// check.CapabilityBrowser.
+	Capabilities []string
 }
+
+// Can reports whether the agent advertised a capability.
+func (a Agent) Can(capability string) bool { return slices.Contains(a.Capabilities, capability) }
 
 // Shared reports whether the agent belongs to the shared pool.
 func (a Agent) Shared() bool { return a.OrgID == nil }
 
-const agentCols = `id, org_id, name, region, version, hostname, last_seen_at, created_at`
+const agentCols = `id, org_id, name, region, version, hostname, last_seen_at, created_at, capabilities`
 
 func scanAgent(row interface{ Scan(...any) error }) (Agent, error) {
 	var a Agent
-	err := row.Scan(&a.ID, &a.OrgID, &a.Name, &a.Region, &a.Version, &a.Hostname, &a.LastSeenAt, &a.CreatedAt)
+	err := row.Scan(&a.ID, &a.OrgID, &a.Name, &a.Region, &a.Version, &a.Hostname, &a.LastSeenAt, &a.CreatedAt, &a.Capabilities)
 	return a, err
 }
 
@@ -42,11 +49,11 @@ func (s *Store) AgentByToken(ctx context.Context, tokenHash []byte) (Agent, erro
 	return a, notFound(err)
 }
 
-// TouchAgent records that an agent checked in.
-func (s *Store) TouchAgent(ctx context.Context, id int64, version, hostname string) error {
+// TouchAgent records that an agent checked in, with what it can run.
+func (s *Store) TouchAgent(ctx context.Context, id int64, version, hostname string, capabilities []string) error {
 	_, err := s.pool.Exec(ctx,
-		`UPDATE agents SET last_seen_at = now(), version = $2, hostname = $3 WHERE id = $1`,
-		id, version, hostname)
+		`UPDATE agents SET last_seen_at = now(), version = $2, hostname = $3, capabilities = $4 WHERE id = $1`,
+		id, version, hostname, nonNil(capabilities))
 	return err
 }
 

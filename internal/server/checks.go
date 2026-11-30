@@ -75,6 +75,7 @@ type headerRow struct {
 
 type checkForm struct {
 	ID              int64
+	Type            string
 	Name            string
 	Method          string
 	URL             string
@@ -87,6 +88,9 @@ type checkForm struct {
 	Assertions      []check.Assertion
 	Regions         []string
 	Errors          []string
+	// Browser checks.
+	WaitUntil       string
+	WaitForSelector string
 }
 
 // regionOption is a checkbox on the check form.
@@ -101,22 +105,39 @@ type formPage struct {
 	Form           checkForm
 	RegionOptions  []regionOption
 	Methods        []string
+	WaitConditions []string
 	SourceOpsJSON  string
-	MinInterval    int
-	MinTimeout     int
-	MaxTimeout     int
-	EmptyHeader    headerRow
-	EmptyAssertion check.Assertion
+	// NoBrowserAgents warns that no agent can run browser checks yet.
+	NoBrowserAgents bool
+	MinInterval     int
+	MinTimeout      int
+	MaxTimeout      int
+	EmptyHeader     headerRow
+	EmptyAssertion  check.Assertion
 }
 
-var sourceOpsJSON = func() string {
-	m := map[string][]string{}
-	for _, src := range check.Sources() {
-		m[src] = check.OpsFor(src)
+// sourceOpsJSON maps each assertion source to its operators, per check
+// type, for the form's script.
+var sourceOpsJSON = func() map[string]string {
+	enc := func(sources []string, ops func(string) []string) string {
+		m := map[string][]string{}
+		for _, src := range sources {
+			m[src] = ops(src)
+		}
+		b, _ := json.Marshal(m)
+		return string(b)
 	}
-	b, _ := json.Marshal(m)
-	return string(b)
+	return map[string]string{
+		check.TypeHTTP:    enc(check.Sources(), check.OpsFor),
+		check.TypeBrowser: enc(check.BrowserSources(), check.BrowserOpsFor),
+	}
 }()
+
+// browserCapable reports whether any agent available to the org can run
+// browser checks.
+func browserCapable(agents []store.Agent) bool {
+	return slices.ContainsFunc(agents, func(a store.Agent) bool { return a.Can(check.CapabilityBrowser) })
+}
 
 func (s *Server) renderForm(w http.ResponseWriter, r *http.Request, status int, f checkForm) {
 	title := "New check"
@@ -124,17 +145,29 @@ func (s *Server) renderForm(w http.ResponseWriter, r *http.Request, status int, 
 		title = "Edit " + f.Name
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	available, err := s.store.ListRegions(r.Context(), sessionFrom(r.Context()).Org.ID)
+	orgID := sessionFrom(r.Context()).Org.ID
+	available, err := s.store.ListRegions(r.Context(), orgID)
 	if err != nil {
 		s.serverError(w, r, err)
 		return
 	}
-	s.render(w, r, status, "check_form", title, "checks", formPage{
+	page := formPage{
 		Form: f, RegionOptions: regionOptions(available, f.Regions),
-		Methods: check.Methods(), SourceOpsJSON: sourceOpsJSON,
+		Methods: check.Methods(), WaitConditions: check.WaitConditions(), SourceOpsJSON: sourceOpsJSON[f.Type],
 		MinInterval: check.MinIntervalSeconds, MinTimeout: check.MinTimeoutMS, MaxTimeout: check.MaxTimeoutMS,
 		EmptyAssertion: check.Assertion{Source: check.SourceJSON, Op: check.OpExists},
-	})
+	}
+	if f.Type == check.TypeBrowser {
+		page.MinInterval = check.MinBrowserIntervalSeconds
+		page.EmptyAssertion = check.Assertion{Source: check.SourceSelector, Op: check.OpExists}
+		agents, err := s.store.ListAgents(r.Context(), orgID)
+		if err != nil {
+			s.serverError(w, r, err)
+			return
+		}
+		page.NoBrowserAgents = !browserCapable(agents)
+	}
+	s.render(w, r, status, "check_form", title, "checks", page)
 }
 
 func regionOptions(available, selected []string) []regionOption {
@@ -151,8 +184,16 @@ func regionOptions(available, selected []string) []regionOption {
 }
 
 func formFromCheck(c store.Check) checkForm {
+	if c.Type == check.TypeBrowser && c.Browser != nil {
+		return checkForm{
+			ID: c.ID, Type: c.Type, Name: c.Name, URL: c.Browser.URL,
+			IntervalSeconds: c.IntervalSeconds, TimeoutMS: c.TimeoutMS, Enabled: c.Enabled,
+			Assertions: c.Browser.Assertions, Regions: c.Regions,
+			WaitUntil: c.Browser.WaitUntil, WaitForSelector: c.Browser.WaitForSelector,
+		}
+	}
 	f := checkForm{
-		ID: c.ID, Name: c.Name, Method: c.Config.Method, URL: c.Config.URL,
+		ID: c.ID, Type: check.TypeHTTP, Name: c.Name, Method: c.Config.Method, URL: c.Config.URL,
 		IntervalSeconds: c.IntervalSeconds, TimeoutMS: c.TimeoutMS,
 		FollowRedirects: c.Config.FollowRedirects, Enabled: c.Enabled, Body: c.Config.Body,
 		Assertions: c.Config.Assertions, Regions: c.Regions,
@@ -178,6 +219,7 @@ func (s *Server) parseCheckForm(r *http.Request, existing *store.Check) (checkFo
 	}
 	pf := r.PostForm
 	f := checkForm{
+		Type:            check.TypeHTTP,
 		Name:            strings.TrimSpace(pf.Get("name")),
 		Method:          strings.ToUpper(strings.TrimSpace(pf.Get("method"))),
 		URL:             strings.TrimSpace(pf.Get("url")),
@@ -199,8 +241,19 @@ func (s *Server) parseCheckForm(r *http.Request, existing *store.Check) (checkFo
 		problems = append(problems, "name is too long")
 	}
 
+	// The type is chosen on creation and never changes.
 	if existing != nil {
-		f.ID = existing.ID
+		f.ID, f.Type = existing.ID, existing.Type
+	} else if pf.Get("type") == check.TypeBrowser {
+		f.Type = check.TypeBrowser
+	}
+	if f.Type == check.TypeBrowser {
+		f.Method, f.Body, f.FollowRedirects = "", "", false
+		f.WaitUntil = pf.Get("wait_until")
+		if f.WaitUntil == check.WaitLoad {
+			f.WaitUntil = "" // the default
+		}
+		f.WaitForSelector = strings.TrimSpace(pf.Get("wait_for_selector"))
 	}
 	// keep resolves a blank secret row to the saved value it refers to: the
 	// ref must name a secret header of this check with the same name, and
@@ -220,6 +273,9 @@ func (s *Server) parseCheckForm(r *http.Request, existing *store.Check) (checkFo
 	}
 
 	names, values, secrets, refs := pf["header_name"], pf["header_value"], pf["header_secret"], pf["header_ref"]
+	if f.Type == check.TypeBrowser {
+		names = nil // browser checks send no custom headers (yet)
+	}
 	var headers []check.Header
 	for i, name := range names {
 		name = strings.TrimSpace(name)
@@ -288,27 +344,34 @@ func (s *Server) parseCheckForm(r *http.Request, existing *store.Check) (checkFo
 		if a.Source != check.SourceJSONSchema && a.Source != check.SourceBody {
 			a.Value = strings.TrimSpace(a.Value)
 		}
-		if a.Source != check.SourceHeader && a.Source != check.SourceJSON {
+		if !usesPath(f.Type, a.Source) {
 			a.Path = ""
 		}
-		if a.Op == check.OpExists || a.Op == check.OpNotExists {
+		if a.Op == check.OpExists || a.Op == check.OpNotExists || a.Op == check.OpNotBlank {
 			a.Value = ""
 		}
 		f.Assertions = append(f.Assertions, a)
 	}
 
 	c := store.Check{
-		ID: f.ID, Name: f.Name, Type: check.TypeHTTP, Enabled: f.Enabled, Regions: f.Regions,
+		ID: f.ID, Name: f.Name, Type: f.Type, Enabled: f.Enabled, Regions: f.Regions,
 		IntervalSeconds: f.IntervalSeconds, TimeoutMS: f.TimeoutMS,
-		Config: check.HTTPConfig{
+	}
+	if f.Type == check.TypeBrowser {
+		c.Browser = &check.BrowserConfig{
+			URL: f.URL, WaitUntil: f.WaitUntil, WaitForSelector: f.WaitForSelector, Assertions: f.Assertions,
+		}
+	} else {
+		c.Config = check.HTTPConfig{
 			Method: f.Method, URL: f.URL, Headers: headers, Body: f.Body,
 			FollowRedirects: f.FollowRedirects, Assertions: f.Assertions,
-		},
+		}
 	}
-	spec := check.Spec{Type: c.Type, IntervalSeconds: c.IntervalSeconds, TimeoutMS: c.TimeoutMS, HTTP: &c.Config}
-	var previous *check.HTTPConfig
+	spec := c.Spec()
+	var previous *check.Spec
 	if existing != nil {
-		previous = &existing.Config
+		p := existing.Spec()
+		previous = &p
 	}
 	if err := spec.ValidateForSave(previous); err != nil {
 		var ve *check.ValidationError
@@ -330,6 +393,19 @@ func (s *Server) parseCheckForm(r *http.Request, existing *store.Check) (checkFo
 	return f, c, nil
 }
 
+// usesPath reports whether an assertion source takes a path: a header name,
+// JSON path, CSS selector, or a filter for counted page messages.
+func usesPath(typ, source string) bool {
+	if typ == check.TypeBrowser {
+		switch source {
+		case check.SourceSelector, check.SourceJSErrors, check.SourceConsoleErrors, check.SourceFailedRequests:
+			return true
+		}
+		return false
+	}
+	return source == check.SourceHeader || source == check.SourceJSON
+}
+
 func at(s []string, i int) string {
 	if i < len(s) {
 		return s[i]
@@ -340,8 +416,18 @@ func at(s []string, i int) string {
 // --- create / edit ----------------------------------------------------------
 
 func (s *Server) handleNewCheck(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Query().Get("type") == check.TypeBrowser {
+		s.renderForm(w, r, http.StatusOK, checkForm{
+			Type: check.TypeBrowser, IntervalSeconds: 300, TimeoutMS: 30_000, Enabled: true,
+			Assertions: []check.Assertion{
+				{Source: check.SourcePage, Op: check.OpNotBlank},
+				{Source: check.SourceJSErrors, Op: check.OpEq, Value: "0"},
+			},
+		})
+		return
+	}
 	s.renderForm(w, r, http.StatusOK, checkForm{
-		Method: http.MethodGet, IntervalSeconds: 60, TimeoutMS: 10_000, FollowRedirects: true, Enabled: true,
+		Type: check.TypeHTTP, Method: http.MethodGet, IntervalSeconds: 60, TimeoutMS: 10_000, FollowRedirects: true, Enabled: true,
 		Assertions: []check.Assertion{{Source: check.SourceStatusCode, Op: check.OpIn, Value: "200-299"}},
 	})
 }
@@ -482,6 +568,10 @@ type detailData struct {
 	Stats        []store.AgentStats
 	Results      []store.StoredResult
 	TLSExpiresAt *time.Time
+	// Browser checks: the newest result with page details, and whether
+	// any agent can run browser checks at all.
+	LatestBrowser   *store.StoredResult
+	NoBrowserAgents bool
 }
 
 func (s *Server) handleCheckDetail(w http.ResponseWriter, r *http.Request) {
@@ -531,6 +621,20 @@ func (s *Server) handleCheckDetail(w http.ResponseWriter, r *http.Request) {
 			d.TLSExpiresAt = res.TLSExpiresAt
 			break
 		}
+	}
+	if c.Type == check.TypeBrowser {
+		for i := range results {
+			if results[i].Browser != nil && results[i].Browser.FinalURL != "" {
+				d.LatestBrowser = &results[i]
+				break
+			}
+		}
+		agents, err := s.store.ListAgents(ctx, orgID)
+		if err != nil {
+			s.serverError(w, r, err)
+			return
+		}
+		d.NoBrowserAgents = !browserCapable(agents)
 	}
 	d.Status = detailStatus(c, results)
 	s.render(w, r, http.StatusOK, "check_detail", c.Name, "checks", d)

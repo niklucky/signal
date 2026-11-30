@@ -10,9 +10,12 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
+	"time"
 
 	"github.com/niklucky/signal/internal/agent"
+	"github.com/niklucky/signal/internal/browser"
 )
 
 var version = "dev"
@@ -32,6 +35,11 @@ Run configuration (environment, falling back to the credentials file):
   SIGNAL_ALLOW_PRIVATE_TARGETS  allow checks against private/loopback addresses
                                 (default false; keep false on shared agents)
   SIGNAL_CONCURRENCY            max checks running at once (default 32)
+  SIGNAL_BROWSER                run browser checks: "auto" finds Chromium/Chrome,
+                                or a path to the binary (default off)
+  SIGNAL_BROWSER_CONCURRENCY    max browser checks running at once (default 2)
+  SIGNAL_BROWSER_NO_SANDBOX     disable Chromium's sandbox (needed as root or in
+                                some containers; avoid on shared agents)
   SIGNAL_LOG_LEVEL              debug, info, warn, error (default info)
 
 Enroll:
@@ -96,25 +104,65 @@ func run() error {
 
 	allowPrivate, _ := strconv.ParseBool(config(file, "SIGNAL_ALLOW_PRIVATE_TARGETS"))
 	concurrency, _ := strconv.Atoi(config(file, "SIGNAL_CONCURRENCY"))
+	browserConcurrency, _ := strconv.Atoi(config(file, "SIGNAL_BROWSER_CONCURRENCY"))
 	hostname, _ := os.Hostname()
-	a, err := agent.New(agent.Config{
-		ServerURL:    config(file, "SIGNAL_SERVER_URL"),
-		Token:        config(file, "SIGNAL_AGENT_TOKEN"),
-		AllowPrivate: allowPrivate,
-		Version:      version,
-		Hostname:     hostname,
-		Concurrency:  concurrency,
-	})
-	if err != nil {
-		fmt.Fprint(os.Stderr, usage)
-		return err
+	cfg := agent.Config{
+		ServerURL:          config(file, "SIGNAL_SERVER_URL"),
+		Token:              config(file, "SIGNAL_AGENT_TOKEN"),
+		AllowPrivate:       allowPrivate,
+		Version:            version,
+		Hostname:           hostname,
+		Concurrency:        concurrency,
+		BrowserConcurrency: browserConcurrency,
 	}
-	// Don't keep the token in the environment of anything we might spawn.
+	// Don't keep the token in the environment of anything we might spawn
+	// (including the browser).
 	os.Unsetenv("SIGNAL_AGENT_TOKEN")
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	noSandbox, _ := strconv.ParseBool(config(file, "SIGNAL_BROWSER_NO_SANDBOX"))
+	cfg.Browser = setupBrowser(ctx, config(file, "SIGNAL_BROWSER"), noSandbox, allowPrivate)
+
+	a, err := agent.New(cfg)
+	if err != nil {
+		fmt.Fprint(os.Stderr, usage)
+		return err
+	}
 	return a.Run(ctx)
+}
+
+// setupBrowser returns a browser runner if browser checks are enabled and
+// the browser starts. On failure the agent runs without browser checks, so
+// the server does not assign it any.
+func setupBrowser(ctx context.Context, setting string, noSandbox, allowPrivate bool) *browser.Runner {
+	switch strings.ToLower(strings.TrimSpace(setting)) {
+	case "", "off", "false", "0", "no":
+		return nil
+	case "auto", "on", "true", "1", "yes":
+		setting = ""
+	}
+	path, err := browser.Find(setting)
+	if err != nil {
+		slog.Error("browser checks disabled: no usable browser (install chromium or set SIGNAL_BROWSER to its path)", "err", err)
+		return nil
+	}
+	r := browser.New(browser.Options{ExecPath: path, NoSandbox: noSandbox, AllowPrivate: allowPrivate})
+	tctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	if err := r.SelfTest(tctx); err != nil {
+		hint := ""
+		if !noSandbox && os.Geteuid() == 0 {
+			hint = "; Chromium refuses to run as root with its sandbox: run the agent as a regular user, or set SIGNAL_BROWSER_NO_SANDBOX=1"
+		}
+		slog.Error("browser checks disabled: the browser failed to start"+hint, "browser", path, "err", err)
+		return nil
+	}
+	if noSandbox {
+		slog.Warn("browser sandbox disabled (SIGNAL_BROWSER_NO_SANDBOX); a compromised page renderer runs with the agent's privileges")
+	}
+	slog.Info("browser checks enabled", "browser", path)
+	return r
 }
 
 func enroll(args []string) error {

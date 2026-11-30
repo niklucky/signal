@@ -32,14 +32,24 @@
   var labels = {
     eq: "equals", neq: "not equals", lt: "<", lte: "≤", gt: ">", gte: "≥", "in": "in",
     contains: "contains", not_contains: "not contains", matches: "matches regex",
-    exists: "exists", not_exists: "not exists", valid: "is valid"
+    exists: "exists", not_exists: "not exists", valid: "is valid", not_blank: "is not blank"
   };
-  var needsPath = { header: "Header name", json: "JSON path, e.g. data.items.#" };
-  var noValue = { exists: true, not_exists: true };
+  var paths = {
+    http: { header: "Header name", json: "JSON path, e.g. data.items.#" },
+    browser: {
+      selector: "CSS selector, e.g. #checkout",
+      js_errors: "only matching (regex, optional)",
+      console_errors: "only matching (regex, optional)",
+      failed_requests: "only URLs matching (regex, optional)"
+    }
+  };
+  var needsPath = {};
+  var noValue = { exists: true, not_exists: true, not_blank: true };
 
   var form = document.getElementById("check-form");
   var sourceOps = {};
   if (form) {
+    needsPath = paths[form.getAttribute("data-type")] || paths.http;
     try { sourceOps = JSON.parse(form.getAttribute("data-source-ops") || "{}"); } catch (_) {}
     form.querySelectorAll(".assertion-row").forEach(syncAssertion);
     form.addEventListener("change", function (e) {

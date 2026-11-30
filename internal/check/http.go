@@ -82,13 +82,17 @@ func runHTTP(ctx context.Context, s *Spec, opts RunOptions) Result {
 	}
 
 	dialer := &net.Dialer{Timeout: timeout}
+	dial := dialer.DialContext
 	if !opts.AllowPrivate {
 		dialer.Control = publicOnlyControl
+		dial = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return GuardedDial(ctx, dialer, network, addr)
+		}
 	}
 	var t phaseTimer
 	transport := &http.Transport{
 		Proxy:                  nil, // never route through an env proxy: the guard must see the real target
-		DialContext:            t.dial(dialer.DialContext),
+		DialContext:            t.dial(dial),
 		TLSHandshakeTimeout:    timeout,
 		ResponseHeaderTimeout:  timeout,
 		DisableKeepAlives:      true, // fresh connection each run so timings include DNS/TCP/TLS

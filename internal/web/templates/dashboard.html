@@ -4,26 +4,46 @@
   <div class="actions">
     <a href="/checks/new" role="button">New API check</a>
     <a href="/checks/new?type=browser" role="button" class="outline">New browser check</a>
+    <a href="/projects/new" role="button" class="outline secondary">New project</a>
   </div>
 </div>
 {{if not .Data.HasAgents}}
 <p class="notice">No agents yet. <a href="/agents">Add an agent</a> to start running checks.</p>
 {{end}}
-{{if .Data.Checks}}
-<div class="overflow-auto">
-<table class="striped">
-  <thead><tr><th>Status</th><th>Name</th><th>Uptime 24h</th><th>p95 24h</th><th>Agents</th><th>Last run</th></tr></thead>
-  {{template "rows" .Data}}
-</table>
-</div>
-{{else}}
-<p class="muted">No checks yet. <a href="/checks/new">Create your first check.</a></p>
-{{end}}
+<div class="overflow-auto">{{template "rows" .Data}}</div>
 {{end}}
 
 {{define "rows"}}
-<tbody id="check-rows" hx-get="/checks/rows" hx-trigger="every 30s" hx-swap="outerHTML">
-{{range .Checks}}
+<div id="check-rows" hx-get="/checks/rows" hx-trigger="every 30s" hx-swap="outerHTML">
+{{if or .Projects .Ungrouped}}
+<table class="striped">
+  <thead><tr><th>Status</th><th>Name</th><th>Uptime 24h</th><th>p95 24h</th><th>Agents</th><th>Last run</th></tr></thead>
+  {{range .Projects}}
+  <tbody id="project-{{.ID}}">
+    <tr class="project-heading"><th scope="rowgroup" colspan="6"><div>
+      <span>{{.Name}}</span>
+      <a href="/projects/{{.ID}}/edit" class="small" aria-label="Edit project {{.Name}}">Edit project</a>
+    </div></th></tr>
+    {{if .Checks}}{{template "check-list" .Checks}}{{else}}
+    <tr><td colspan="6" class="muted small">No checks in this project.</td></tr>
+    {{end}}
+  </tbody>
+  {{end}}
+  {{if .Ungrouped}}
+  <tbody>
+    {{if .Projects}}<tr class="project-heading"><th scope="rowgroup" colspan="6">Ungrouped</th></tr>{{end}}
+    {{template "check-list" .Ungrouped}}
+  </tbody>
+  {{end}}
+</table>
+{{else}}
+<p class="muted">No checks yet. <a href="/checks/new">Create your first check.</a></p>
+{{end}}
+</div>
+{{end}}
+
+{{define "check-list"}}
+{{range .}}
 <tr>
   <td><span class="badge {{.Status}}">{{.Status}}</span></td>
   <td>
@@ -37,5 +57,4 @@
   <td class="small">{{agop .LastAt}}</td>
 </tr>
 {{end}}
-</tbody>
 {{end}}

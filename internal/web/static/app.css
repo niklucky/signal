@@ -27,6 +27,12 @@ nav .brand { font-weight: 700; display: inline-flex; align-items: center; gap: .
 .page-head p { margin: 0; }
 .actions { display: flex; gap: .5rem; flex-wrap: wrap; }
 .actions button, .actions [role=button] { margin: 0; }
+.project-heading th { background: var(--pico-card-sectioning-background-color); }
+.project-heading th > div { display: flex; justify-content: space-between; gap: .75rem; align-items: baseline; }
+.project-heading a { flex-shrink: 0; }
+.check-project { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin-bottom: 1rem; }
+.check-project label, .check-project select { margin: 0; }
+.check-project select { width: auto; max-width: 100%; }
 
 .badge { display: inline-block; padding: .1rem .5rem; border-radius: 999px; font-size: .75rem; font-weight: 600; text-transform: uppercase; letter-spacing: .03em; color: #fff; background: var(--sig-muted); vertical-align: middle; }
 .badge.up { background: var(--sig-up); }

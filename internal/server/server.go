@@ -116,11 +116,18 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /checks/{id}", s.requireUser(s.handleCheckDetail))
 	mux.HandleFunc("GET /checks/{id}/edit", s.requireUser(s.handleEditCheck))
 	mux.HandleFunc("POST /checks/{id}", s.requireUser(s.handleUpdateCheck))
+	mux.HandleFunc("POST /checks/{id}/project", s.requireUser(s.handleSetCheckProject))
 	mux.HandleFunc("POST /checks/{id}/toggle", s.requireUser(s.handleToggleCheck))
 	mux.HandleFunc("POST /checks/{id}/delete", s.requireUser(s.handleDeleteCheck))
 	mux.HandleFunc("GET /checks/{id}/series.json", s.requireUser(s.handleCheckSeries))
 	mux.HandleFunc("GET /checks/{id}/results/{rid}", s.requireUser(s.handleResultArtifacts))
 	mux.HandleFunc("GET /checks/{id}/results/{rid}/screenshot.jpg", s.requireUser(s.handleScreenshot))
+
+	mux.HandleFunc("GET /projects/new", s.requireUser(s.handleNewProject))
+	mux.HandleFunc("POST /projects", s.requireUser(s.handleSaveProject))
+	mux.HandleFunc("GET /projects/{id}/edit", s.requireUser(s.handleEditProject))
+	mux.HandleFunc("POST /projects/{id}", s.requireUser(s.handleSaveProject))
+	mux.HandleFunc("POST /projects/{id}/delete", s.requireUser(s.handleDeleteProject))
 
 	mux.HandleFunc("GET /alerts", s.requireUser(s.handleAlerts))
 	mux.HandleFunc("GET /alerts/channels/new", s.requireUser(s.handleNewChannel))

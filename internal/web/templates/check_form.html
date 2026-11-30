@@ -15,6 +15,14 @@
 <form method="post" action="{{if $f.ID}}/checks/{{$f.ID}}{{else}}/checks{{end}}" id="check-form" data-source-ops="{{.Data.SourceOpsJSON}}" data-type="{{$f.Type}}">
   {{if not $f.ID}}<input type="hidden" name="type" value="{{$f.Type}}">{{end}}
   <label>Name <input name="name" value="{{$f.Name}}" required maxlength="200" placeholder="{{if eq $f.Type "browser"}}Shop home page{{else}}Production API health{{end}}"></label>
+  {{if .Data.Projects}}
+  <label>Project
+    <select name="project_id">
+      <option value="0">Ungrouped</option>
+      {{range .Data.Projects}}<option value="{{.ID}}"{{if eq .ID $f.ProjectID}} selected{{end}}>{{.Name}}</option>{{end}}
+    </select>
+  </label>
+  {{end}}
 
   {{if eq $f.Type "browser"}}
   <label>Page URL <input name="url" type="url" value="{{$f.URL}}" required placeholder="https://shop.example.com/"></label>

@@ -167,11 +167,22 @@ func (s *Store) DeleteCheck(ctx context.Context, orgID, id int64) error {
 
 // CreateCheckWithRule creates a check and its alert rule together.
 func (s *Store) CreateCheckWithRule(ctx context.Context, c Check, r AlertRule) (Check, error) {
+	return s.CreateCheckWithRuleInProject(ctx, c, r, 0)
+}
+
+// CreateCheckWithRuleInProject creates the check, its alert rule, and its
+// membership in a project together. Zero creates an ungrouped check.
+func (s *Store) CreateCheckWithRuleInProject(ctx context.Context, c Check, r AlertRule, projectID int64) (Check, error) {
 	var created Check
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		var err error
 		if created, err = createCheck(ctx, tx, c); err != nil {
 			return err
+		}
+		if projectID != 0 {
+			if err := assignCheckProject(ctx, tx, created.OrgID, created.ID, projectID); err != nil {
+				return err
+			}
 		}
 		r.CheckID = created.ID
 		return setAlertRule(ctx, tx, created.OrgID, r)
@@ -287,6 +298,7 @@ func nonNil(s []string) []string {
 // CheckSummary is a dashboard row.
 type CheckSummary struct {
 	ID              int64
+	ProjectID       int64
 	Name            string
 	Type            string
 	URL             string
@@ -308,10 +320,11 @@ type CheckSummary struct {
 // Status considers each agent's latest result within 3 intervals.
 func (s *Store) ListCheckSummaries(ctx context.Context, orgID int64) ([]CheckSummary, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT c.id, c.name, c.type, coalesce(c.config->>'url', ''), coalesce(c.config->>'method', ''), c.enabled, c.interval_seconds,
+		SELECT c.id, coalesce(cp.project_id, 0), c.name, c.type, coalesce(c.config->>'url', ''), coalesce(c.config->>'method', ''), c.enabled, c.interval_seconds,
 		       latest.agents_up, latest.agents_total, latest.last_at, coalesce(latest.last_error, ''),
 		       stats.uptime, stats.p95, stats.n
 		FROM checks c
+		LEFT JOIN check_projects cp ON cp.check_id = c.id AND cp.org_id = c.org_id
 		LEFT JOIN LATERAL (
 			SELECT count(*) FILTER (WHERE l.ok) AS agents_up, count(*) AS agents_total,
 			       max(l.started_at) AS last_at,
@@ -340,7 +353,7 @@ func (s *Store) ListCheckSummaries(ctx context.Context, orgID int64) ([]CheckSum
 	for rows.Next() {
 		var cs CheckSummary
 		var up, total int64
-		if err := rows.Scan(&cs.ID, &cs.Name, &cs.Type, &cs.URL, &cs.Method, &cs.Enabled, &cs.IntervalSeconds,
+		if err := rows.Scan(&cs.ID, &cs.ProjectID, &cs.Name, &cs.Type, &cs.URL, &cs.Method, &cs.Enabled, &cs.IntervalSeconds,
 			&up, &total, &cs.LastAt, &cs.LastError, &cs.Uptime24h, &cs.P95ms24h, &cs.Checks24h); err != nil {
 			return nil, err
 		}

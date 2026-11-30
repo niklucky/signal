@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/niklucky/signal/internal/alert"
 	"github.com/niklucky/signal/internal/check"
 )
 
@@ -89,11 +90,15 @@ func (c Check) URL() string {
 
 // CreateCheck inserts a check and returns it with ID set.
 func (s *Store) CreateCheck(ctx context.Context, c Check) (Check, error) {
+	return createCheck(ctx, s.pool, c)
+}
+
+func createCheck(ctx context.Context, q querier, c Check) (Check, error) {
 	cfg, err := c.configJSON()
 	if err != nil {
 		return c, err
 	}
-	return scanCheck(s.pool.QueryRow(ctx, `
+	return scanCheck(q.QueryRow(ctx, `
 		INSERT INTO checks (org_id, name, type, enabled, interval_seconds, timeout_ms, config, regions)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING `+checkCols,
 		c.OrgID, c.Name, c.Type, c.Enabled, c.IntervalSeconds, c.TimeoutMS, cfg, nonNil(c.Regions)))
@@ -101,11 +106,15 @@ func (s *Store) CreateCheck(ctx context.Context, c Check) (Check, error) {
 
 // UpdateCheck saves a check owned by c.OrgID. A check's type never changes.
 func (s *Store) UpdateCheck(ctx context.Context, c Check) error {
+	return updateCheck(ctx, s.pool, c)
+}
+
+func updateCheck(ctx context.Context, q querier, c Check) error {
 	cfg, err := c.configJSON()
 	if err != nil {
 		return err
 	}
-	tag, err := s.pool.Exec(ctx, `
+	tag, err := q.Exec(ctx, `
 		UPDATE checks SET name = $3, enabled = $4, interval_seconds = $5, timeout_ms = $6, config = $7, regions = $8, updated_at = now()
 		WHERE id = $1 AND org_id = $2 AND type = $9`,
 		c.ID, c.OrgID, c.Name, c.Enabled, c.IntervalSeconds, c.TimeoutMS, cfg, nonNil(c.Regions), c.Type)
@@ -132,12 +141,51 @@ func (s *Store) GetCheck(ctx context.Context, orgID, id int64) (Check, error) {
 }
 
 // DeleteCheck deletes a check and its results.
+// An open incident is closed first (reason "deleted"), so the channels
+// told it opened hear that it closed.
 func (s *Store) DeleteCheck(ctx context.Context, orgID, id int64) error {
-	tag, err := s.pool.Exec(ctx, `DELETE FROM checks WHERE id = $1 AND org_id = $2`, id, orgID)
-	if err == nil && tag.RowsAffected() == 0 {
-		return ErrNotFound
-	}
-	return err
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if err := lockCheckIncidents(ctx, tx, id); err != nil {
+			return err
+		}
+		var open *int64
+		if err := tx.QueryRow(ctx, `SELECT i.id FROM checks c LEFT JOIN incidents i ON i.check_id = c.id AND i.resolved_at IS NULL
+			WHERE c.id = $1 AND c.org_id = $2`, id, orgID).Scan(&open); err != nil {
+			return notFound(err)
+		}
+		if open != nil {
+			if _, err := closeIncident(ctx, tx, *open, alert.ReasonDeleted); err != nil {
+				return err
+			}
+		}
+		_, err := tx.Exec(ctx, `DELETE FROM checks WHERE id = $1 AND org_id = $2`, id, orgID)
+		return err
+	})
+}
+
+// CreateCheckWithRule creates a check and its alert rule together.
+func (s *Store) CreateCheckWithRule(ctx context.Context, c Check, r AlertRule) (Check, error) {
+	var created Check
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		var err error
+		if created, err = createCheck(ctx, tx, c); err != nil {
+			return err
+		}
+		r.CheckID = created.ID
+		return setAlertRule(ctx, tx, created.OrgID, r)
+	})
+	return created, err
+}
+
+// UpdateCheckWithRule saves a check and its alert rule together.
+func (s *Store) UpdateCheckWithRule(ctx context.Context, c Check, r AlertRule) error {
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if err := updateCheck(ctx, tx, c); err != nil {
+			return err
+		}
+		r.CheckID = c.ID
+		return setAlertRule(ctx, tx, c.OrgID, r)
+	})
 }
 
 // assignedFilter selects the enabled checks an agent runs: its org's checks

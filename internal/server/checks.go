@@ -495,12 +495,8 @@ func (s *Server) handleCreateCheck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c.OrgID = sess.Org.ID
-	created, err := s.store.CreateCheck(r.Context(), c)
+	created, err := s.store.CreateCheckWithRule(r.Context(), c, f.alertRule(0))
 	if err != nil {
-		s.serverError(w, r, err)
-		return
-	}
-	if err := s.store.SetAlertRule(r.Context(), sess.Org.ID, f.alertRule(created.ID)); err != nil {
 		s.serverError(w, r, err)
 		return
 	}
@@ -550,11 +546,7 @@ func (s *Server) handleUpdateCheck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c.OrgID = sess.Org.ID
-	if err := s.store.UpdateCheck(r.Context(), c); err != nil {
-		s.storeErr(w, r, err)
-		return
-	}
-	if err := s.store.SetAlertRule(r.Context(), sess.Org.ID, f.alertRule(c.ID)); err != nil {
+	if err := s.store.UpdateCheckWithRule(r.Context(), c, f.alertRule(c.ID)); err != nil {
 		s.storeErr(w, r, err)
 		return
 	}
@@ -623,17 +615,18 @@ func parseRange(r *http.Request) (string, time.Duration) {
 }
 
 type detailData struct {
-	Check        store.Check
-	Status       string
-	Range        string
-	Ranges       []string
-	Group        string
-	Rollups      bool
-	Regions      []regionRow
-	Stats        []store.AgentStats
-	Results      []store.StoredResult
-	TLSExpiresAt *time.Time
-	Incidents    []store.Incident
+	Check         store.Check
+	Status        string
+	Range         string
+	Ranges        []string
+	Group         string
+	Rollups       bool
+	Regions       []regionRow
+	Stats         []store.AgentStats
+	Results       []store.StoredResult
+	TLSExpiresAt  *time.Time
+	Incidents     []store.Incident
+	AlertFailures int
 	// Browser checks: the newest result with page details, and whether
 	// any agent can run browser checks at all.
 	LatestBrowser   *store.StoredResult
@@ -706,6 +699,12 @@ func (s *Server) handleCheckDetail(w http.ResponseWriter, r *http.Request) {
 		s.serverError(w, r, err)
 		return
 	}
+	rule, err := s.store.GetAlertRule(ctx, orgID, id)
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	d.AlertFailures = rule.Failures
 	d.Status = detailStatus(c, results)
 	s.render(w, r, http.StatusOK, "check_detail", c.Name, "checks", d)
 }

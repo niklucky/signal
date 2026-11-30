@@ -29,6 +29,14 @@ const (
 	EventTest     = "test"
 )
 
+// Why an incident closed.
+const (
+	ReasonRecovered = "recovered"
+	ReasonPaused    = "paused"  // the check was paused
+	ReasonManual    = "manual"  // closed by a user
+	ReasonDeleted   = "deleted" // the check was deleted
+)
+
 // Event is what a notification reports.
 type Event struct {
 	Kind       string     `json:"event"`
@@ -38,8 +46,10 @@ type Event struct {
 	IncidentID int64      `json:"incident_id,omitempty"`
 	OpenedAt   time.Time  `json:"opened_at,omitzero"`
 	ResolvedAt *time.Time `json:"resolved_at,omitempty"`
-	Cause      string     `json:"cause,omitempty"`
-	Locations  []string   `json:"locations,omitempty"`
+	// Reason is why a resolved incident closed (Reason* constants).
+	Reason    string   `json:"reason,omitempty"`
+	Cause     string   `json:"cause,omitempty"`
+	Locations []string `json:"locations,omitempty"`
 	// Link is the check's page in the Signal UI.
 	Link string `json:"link,omitempty"`
 }
@@ -249,33 +259,40 @@ func (s *Sender) telegramCall(ctx context.Context, token, method string, body []
 	return json.Unmarshal(raw, out)
 }
 
+// telegramText renders a message. Every variable part is bounded before
+// escaping, so the text stays under Telegram's 4096-character limit (an
+// escaped character is at most 5 long).
 func telegramText(ev Event) string {
-	e := html.EscapeString
+	e := func(s string, n int) string { return html.EscapeString(truncate(s, n)) }
+	name := e(ev.CheckName, 100)
 	var b strings.Builder
-	switch ev.Kind {
-	case EventOpened:
-		fmt.Fprintf(&b, "🔴 <b>DOWN</b>: %s\n", e(ev.CheckName))
-	case EventResolved:
-		fmt.Fprintf(&b, "✅ <b>RECOVERED</b>: %s\n", e(ev.CheckName))
+	switch {
+	case ev.Kind == EventOpened:
+		fmt.Fprintf(&b, "🔴 <b>DOWN</b>: %s\n", name)
+	case ev.Kind == EventResolved && (ev.Reason == "" || ev.Reason == ReasonRecovered):
+		fmt.Fprintf(&b, "✅ <b>RECOVERED</b>: %s\n", name)
+	case ev.Kind == EventResolved:
+		why := map[string]string{ReasonPaused: "the check was paused", ReasonManual: "closed by hand", ReasonDeleted: "the check was deleted"}[ev.Reason]
+		fmt.Fprintf(&b, "⚪ <b>CLOSED</b>: %s (%s; it may still be down)\n", name, why)
 	default:
-		fmt.Fprintf(&b, "🔔 Test notification from Signal for %s\n", e(ev.CheckName))
+		fmt.Fprintf(&b, "🔔 Test notification from Signal for %s\n", name)
 	}
 	if ev.CheckURL != "" {
-		fmt.Fprintf(&b, "%s\n", e(ev.CheckURL))
+		fmt.Fprintf(&b, "%s\n", e(ev.CheckURL, 150))
 	}
 	switch ev.Kind {
 	case EventOpened:
-		fmt.Fprintf(&b, "Failing from: %s\n", e(LocationsText(ev.Locations)))
+		fmt.Fprintf(&b, "Failing from: %s\n", e(LocationsText(ev.Locations), 150))
 		if ev.Cause != "" {
-			fmt.Fprintf(&b, "Error: %s\n", e(truncate(ev.Cause, 500)))
+			fmt.Fprintf(&b, "Error: %s\n", e(ev.Cause, 300))
 		}
 	case EventResolved:
 		if ev.ResolvedAt != nil && !ev.OpenedAt.IsZero() {
 			fmt.Fprintf(&b, "Down for %s\n", ev.ResolvedAt.Sub(ev.OpenedAt).Round(time.Second))
 		}
 	}
-	if ev.Link != "" {
-		fmt.Fprintf(&b, `<a href="%s">Open in Signal</a>`, e(ev.Link))
+	if ev.Link != "" && len(ev.Link) <= 300 {
+		fmt.Fprintf(&b, `<a href="%s">Open in Signal</a>`, html.EscapeString(ev.Link))
 	}
 	return b.String()
 }

@@ -40,7 +40,10 @@
 {{end}}
 
 {{range .Data.Incidents}}{{if not .ResolvedAt}}
-<p class="notice error-notice"><strong>Down since {{datetime .OpenedAt}}</strong> ({{duration .OpenedAt .ResolvedAt}}) · failing from {{join .Locations ", "}}{{with .Cause}} · {{.}}{{end}}</p>
+<div class="notice error-notice"><strong>Down since {{datetime .OpenedAt}}</strong> ({{duration .OpenedAt .ResolvedAt}}) · failing from {{join .Locations ", "}}{{with .Cause}} · {{.}}{{end}}
+  <form method="post" action="/incidents/{{.ID}}/close" class="inline" data-confirm="Close this incident? Its channels are told it was closed by hand.">
+    <input type="hidden" name="back" value="/checks/{{.CheckID}}"><button type="submit" class="outline secondary small-btn">Close incident</button></form>
+  <p class="muted small">It closes by itself once every failing location passes {{$.Data.AlertFailures}} runs in a row.</p></div>
 {{end}}{{end}}
 
 <nav class="ranges">
@@ -115,7 +118,7 @@
     <tbody>
     {{range .Data.Incidents}}
     <tr>
-      <td>{{if .ResolvedAt}}<span class="badge up">resolved</span>{{else}}<span class="badge down">open</span>{{end}}</td>
+      <td>{{if not .ResolvedAt}}<span class="badge down">open</span>{{else if or (eq .CloseReason "recovered") (eq .CloseReason "")}}<span class="badge up">recovered</span>{{else}}<span class="badge paused">closed: {{.CloseReason}}</span>{{end}}</td>
       <td class="small" title="{{datetime .OpenedAt}}">{{ago .OpenedAt}}</td>
       <td class="small">{{duration .OpenedAt .ResolvedAt}}</td>
       <td class="small">{{join .Locations ", "}}</td>

@@ -289,3 +289,23 @@ func (s *Server) handleFindChats(w http.ResponseWriter, r *http.Request) {
 	}
 	s.renderChannel(w, r, http.StatusOK, f)
 }
+
+// handleCloseIncident closes an open incident by hand (e.g. a location
+// that failed stopped reporting, so it cannot show recovery).
+func (s *Server) handleCloseIncident(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(r)
+	if !ok {
+		s.notFound(w, r)
+		return
+	}
+	if err := s.store.CloseIncident(r.Context(), sessionFrom(r.Context()).Org.ID, id); err != nil {
+		s.storeErr(w, r, err)
+		return
+	}
+	s.setFlash(w, "Incident closed.")
+	back := r.PostFormValue("back")
+	if !strings.HasPrefix(back, "/") || strings.HasPrefix(back, "//") {
+		back = "/alerts"
+	}
+	http.Redirect(w, r, back, http.StatusSeeOther)
+}

@@ -28,22 +28,29 @@ CREATE TABLE alert_rules (
 );
 
 CREATE TABLE incidents (
-    id          bigserial PRIMARY KEY,
-    check_id    bigint NOT NULL REFERENCES checks (id) ON DELETE CASCADE,
-    opened_at   timestamptz NOT NULL DEFAULT now(),
-    resolved_at timestamptz,
-    cause       text NOT NULL DEFAULT '',
-    locations   text[] NOT NULL DEFAULT '{}'
+    id           bigserial PRIMARY KEY,
+    check_id     bigint NOT NULL REFERENCES checks (id) ON DELETE CASCADE,
+    opened_at    timestamptz NOT NULL DEFAULT now(),
+    resolved_at  timestamptz,
+    -- recovered, paused, manual or deleted (empty while open).
+    close_reason text NOT NULL DEFAULT '',
+    cause        text NOT NULL DEFAULT '',
+    locations    text[] NOT NULL DEFAULT '{}',
+    -- The channels told it opened; they (only) are told it closed.
+    channel_ids  bigint[] NOT NULL DEFAULT '{}'
 );
 CREATE UNIQUE INDEX incidents_one_open ON incidents (check_id) WHERE resolved_at IS NULL;
 CREATE INDEX incidents_check_opened ON incidents (check_id, opened_at DESC);
 
+-- The outbox. Each row carries its message (payload), so it can still be
+-- sent after its check and incident are deleted.
 CREATE TABLE notifications (
     id              bigserial PRIMARY KEY,
     org_id          bigint NOT NULL REFERENCES orgs (id) ON DELETE CASCADE,
     channel_id      bigint NOT NULL REFERENCES notification_channels (id) ON DELETE CASCADE,
-    incident_id     bigint REFERENCES incidents (id) ON DELETE CASCADE,
+    incident_key    bigint NOT NULL, -- the incident's id, kept after it is deleted
     event           text NOT NULL CHECK (event IN ('opened', 'resolved')),
+    payload         jsonb NOT NULL,
     status          text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'sent', 'failed')),
     attempts        integer NOT NULL DEFAULT 0,
     next_attempt_at timestamptz NOT NULL DEFAULT now(),
@@ -52,4 +59,4 @@ CREATE TABLE notifications (
     sent_at         timestamptz
 );
 CREATE INDEX notifications_due ON notifications (next_attempt_at) WHERE status = 'pending';
-CREATE INDEX notifications_incident ON notifications (incident_id);
+CREATE INDEX notifications_incident ON notifications (incident_key, channel_id);

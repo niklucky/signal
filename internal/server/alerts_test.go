@@ -176,10 +176,15 @@ func TestAlerting(t *testing.T) {
 		}
 		agents[reg] = tok
 	}
-	report := func(reg string, ok bool, ago time.Duration) {
+	// Runs count only after the check (and its rule) last changed: report
+	// them with increasing start times after that.
+	base := time.Now()
+	seq := 0
+	report := func(reg string, ok bool) {
 		t.Helper()
-		res := check.Result{RunID: reg + strconv.FormatInt(time.Now().UnixNano(), 10), CheckID: checkID,
-			StartedAt: time.Now().Add(-ago).UTC(), OK: ok, StatusCode: 200}
+		seq++
+		res := check.Result{RunID: reg + strconv.Itoa(seq), CheckID: checkID,
+			StartedAt: base.Add(time.Duration(seq) * time.Second).UTC(), OK: ok, StatusCode: 200}
 		if !ok {
 			res.StatusCode, res.Error = 503, "assertion failed: status 503"
 		}
@@ -187,25 +192,25 @@ func TestAlerting(t *testing.T) {
 		r := agentReq(t, "POST", e.srv.URL+"/api/agent/v1/results", agents[reg], bytes.NewReader(b), nil)
 		r.Body.Close()
 	}
-	now := time.Now()
+	now := base.Add(2 * time.Minute)
 	// One failure each: not yet.
-	report("eu", false, 90*time.Second)
-	report("us", false, 90*time.Second)
+	report("eu", false)
+	report("us", false)
 	e.server.EvaluateAlerts(ctx, now)
 	if inc, _ := e.st.ListIncidents(ctx, org.ID, checkID, 5); len(inc) != 0 {
 		t.Fatalf("incident after one failure: %+v", inc)
 	}
 	// Only one location fails twice: still not confirmed.
-	report("eu", false, 30*time.Second)
-	report("us", true, 30*time.Second)
+	report("eu", false)
+	report("us", true)
 	e.server.EvaluateAlerts(ctx, now)
 	if inc, _ := e.st.ListIncidents(ctx, org.ID, checkID, 5); len(inc) != 0 {
 		t.Fatalf("incident from one location: %+v", inc)
 	}
 	// Both locations fail twice in a row: down.
-	report("us", false, 20*time.Second)
-	report("us", false, 10*time.Second)
-	report("eu", false, 10*time.Second)
+	report("us", false)
+	report("us", false)
+	report("eu", false)
 	e.server.EvaluateAlerts(ctx, now)
 	e.server.EvaluateAlerts(ctx, now) // idempotent
 	inc, _ := e.st.ListIncidents(ctx, org.ID, checkID, 5)
@@ -232,22 +237,31 @@ func TestAlerting(t *testing.T) {
 		t.Error("check page lacks the incident banner")
 	}
 
-	// Recovery in one location resolves nothing while the other fails...
-	report("eu", true, 5*time.Second)
+	// One passing run is not recovery; one location recovering while the
+	// other fails resolves nothing...
+	report("eu", true)
+	report("us", true)
+	e.server.EvaluateAlerts(ctx, now)
+	report("eu", true)
 	e.server.EvaluateAlerts(ctx, now)
 	if inc, _ := e.st.ListIncidents(ctx, org.ID, checkID, 5); inc[0].ResolvedAt != nil {
-		t.Fatal("resolved while a location still fails")
+		t.Fatal("resolved before every failing location recovered")
 	}
-	// ...both healthy: resolved and notified.
-	report("us", true, 4*time.Second)
+	// ...both pass twice in a row: recovered and notified.
+	report("us", true)
 	e.server.EvaluateAlerts(ctx, now)
 	inc, _ = e.st.ListIncidents(ctx, org.ID, checkID, 5)
-	if inc[0].ResolvedAt == nil {
-		t.Fatal("incident not resolved")
+	if inc[0].ResolvedAt == nil || inc[0].CloseReason != "recovered" {
+		t.Fatalf("incident not recovered: %+v", inc[0])
 	}
 	e.server.DeliverNotifications(ctx)
 	if texts := tg.texts(); len(texts) != 3 || !strings.Contains(texts[2], "RECOVERED") {
 		t.Fatalf("telegram after recovery: %v", texts)
+	}
+	// The same failures cannot reopen it: evidence starts after the close.
+	e.server.EvaluateAlerts(ctx, now)
+	if inc, _ := e.st.ListIncidents(ctx, org.ID, checkID, 5); len(inc) != 1 {
+		t.Fatalf("reopened from old runs: %+v", inc)
 	}
 	hookMu.Lock()
 	n, sigOK := len(hooks), hookSigOK
@@ -259,7 +273,207 @@ func TestAlerting(t *testing.T) {
 	if n != 2 || !sigOK || first.Kind != "opened" || first.CheckID != checkID || first.Link != "https://signal.test/checks/"+itoa(checkID) {
 		t.Fatalf("webhook deliveries: %d, signature ok %v, first %+v", n, sigOK, first)
 	}
-	if _, page := get(t, alice, e.srv.URL+"/alerts"); !strings.Contains(page, "resolved") || !strings.Contains(page, "Shop") {
+	if _, page := get(t, alice, e.srv.URL+"/alerts"); !strings.Contains(page, "recovered") || !strings.Contains(page, "Shop") {
 		t.Error("alerts page lacks the incident")
+	}
+}
+
+// alertFixture: an org with a webhook channel (receiver controlled by the
+// test) and a check alerting it with failures=1, locations=1.
+type alertFixture struct {
+	e        *env
+	org      store.Org
+	checkID  int64
+	channel  int64
+	hookMu   sync.Mutex
+	status   int // what the receiver answers
+	received []alert.Event
+}
+
+func newAlertFixture(t *testing.T) *alertFixture {
+	f := &alertFixture{status: http.StatusOK}
+	hook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f.hookMu.Lock()
+		defer f.hookMu.Unlock()
+		var ev alert.Event
+		json.NewDecoder(r.Body).Decode(&ev)
+		if f.status == http.StatusOK {
+			f.received = append(f.received, ev)
+		}
+		w.WriteHeader(f.status)
+	}))
+	t.Cleanup(hook.Close)
+	f.e = setupWith(t, func(c *server.Config) { c.AllowPrivateWebhooks = true })
+	ctx := context.Background()
+	alice, org := f.e.user(t, "alice@example.com")
+	f.org = org
+	resp, _ := postForm(t, alice, f.e.srv.URL+"/alerts/channels", url.Values{"kind": {"webhook"}, "name": {"Ops"}, "url": {hook.URL}})
+	f.channel = lastID(t, resp)
+	c, err := f.e.st.CreateCheckWithRule(ctx, store.Check{OrgID: org.ID, Name: "Shop", Type: check.TypeHTTP, Enabled: true,
+		IntervalSeconds: 60, TimeoutMS: 5000, Config: check.HTTPConfig{Method: "GET", URL: "https://shop.example.com"}},
+		store.AlertRule{ChannelIDs: []int64{f.channel}, Failures: 1, Locations: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.checkID = c.ID
+	return f
+}
+
+func (f *alertFixture) answer(status int) {
+	f.hookMu.Lock()
+	f.status = status
+	f.hookMu.Unlock()
+}
+
+func (f *alertFixture) events() []alert.Event {
+	f.hookMu.Lock()
+	defer f.hookMu.Unlock()
+	return append([]alert.Event(nil), f.received...)
+}
+
+func (f *alertFixture) open(t *testing.T) *store.Incident {
+	t.Helper()
+	inc, err := f.e.st.OpenIncident(context.Background(), f.checkID, "boom", []string{"eu"}, time.Now().Add(-time.Hour))
+	if err != nil || inc == nil {
+		t.Fatalf("open: %v %v", inc, err)
+	}
+	return inc
+}
+
+func TestAlertDeliveryOrderingAndFencing(t *testing.T) {
+	f := newAlertFixture(t)
+	ctx := context.Background()
+	// "opened" fails and backs off (an hour here); "resolved" must wait.
+	defer server.SetRetryDelays([]time.Duration{time.Hour})()
+	f.answer(http.StatusBadGateway)
+	inc := f.open(t)
+	f.e.server.DeliverNotifications(ctx)
+	if _, err := f.e.st.ResolveIncident(ctx, inc.ID, alert.ReasonRecovered); err != nil {
+		t.Fatal(err)
+	}
+	f.answer(http.StatusOK)
+	f.e.server.DeliverNotifications(ctx)
+	if ev := f.events(); len(ev) != 0 {
+		t.Fatalf("RECOVERED delivered before DOWN: %+v", ev)
+	}
+
+	// Completions are fenced by attempt: a stale worker cannot overwrite.
+	g := newAlertFixture(t)
+	g.open(t)
+	claimed, err := g.e.st.ClaimNotifications(ctx, 10)
+	if err != nil || len(claimed) != 1 || claimed[0].Attempt != 1 {
+		t.Fatalf("claim: %+v %v", claimed, err)
+	}
+	n := claimed[0]
+	if err := g.e.st.NotificationFailed(ctx, n.ID, n.Attempt+1, "stale", 0, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.e.st.NotificationSent(ctx, n.ID, n.Attempt); err != nil {
+		t.Fatal(err)
+	}
+	d, _ := g.e.st.IncidentDeliveries(ctx, g.org.ID, n.Event.IncidentID)
+	if len(d) != 1 || d[0].Status != "sent" {
+		t.Fatalf("fencing: %+v", d)
+	}
+	// A leased notification is not claimed again.
+	if again, _ := g.e.st.ClaimNotifications(ctx, 10); len(again) != 0 {
+		t.Fatalf("claimed twice: %+v", again)
+	}
+}
+
+func TestAlertDeliveryGivesUp(t *testing.T) {
+	f := newAlertFixture(t)
+	ctx := context.Background()
+	defer server.SetRetryDelays(nil)() // no retries
+	f.answer(http.StatusInternalServerError)
+	inc := f.open(t)
+	f.e.server.DeliverNotifications(ctx)
+	d, _ := f.e.st.IncidentDeliveries(ctx, f.org.ID, inc.ID)
+	if len(d) != 1 || d[0].Status != "failed" || !strings.Contains(d[0].LastError, "500") {
+		t.Fatalf("give up: %+v", d)
+	}
+	// Once "opened" gave up, "resolved" is no longer held back.
+	f.answer(http.StatusOK)
+	f.e.st.ResolveIncident(ctx, inc.ID, alert.ReasonRecovered)
+	f.e.server.DeliverNotifications(ctx)
+	if ev := f.events(); len(ev) != 1 || ev[0].Kind != "resolved" {
+		t.Fatalf("resolved after give-up: %+v", ev)
+	}
+}
+
+func TestAlertLifecycleCloses(t *testing.T) {
+	ctx := context.Background()
+
+	// Pausing closes the incident as "paused", not as a recovery.
+	f := newAlertFixture(t)
+	inc := f.open(t)
+	f.e.server.DeliverNotifications(ctx)
+	if err := f.e.st.SetCheckEnabled(ctx, f.org.ID, f.checkID, false); err != nil {
+		t.Fatal(err)
+	}
+	f.e.server.EvaluateAlerts(ctx, time.Now())
+	f.e.server.DeliverNotifications(ctx)
+	ev := f.events()
+	if len(ev) != 2 || ev[1].Kind != "resolved" || ev[1].Reason != alert.ReasonPaused || ev[1].IncidentID != inc.ID {
+		t.Fatalf("pause: %+v", ev)
+	}
+
+	// Deleting a check mid-incident still tells its channels.
+	g := newAlertFixture(t)
+	g.open(t)
+	g.e.server.DeliverNotifications(ctx)
+	if err := g.e.st.DeleteCheck(ctx, g.org.ID, g.checkID); err != nil {
+		t.Fatal(err)
+	}
+	g.e.server.DeliverNotifications(ctx)
+	ev = g.events()
+	if len(ev) != 2 || ev[1].Reason != alert.ReasonDeleted || ev[1].CheckName != "Shop" {
+		t.Fatalf("delete: %+v", ev)
+	}
+
+	// A verdict from runs older than a newer close opens nothing.
+	h := newAlertFixture(t)
+	inc = h.open(t)
+	before := time.Now().Add(-time.Minute)
+	h.e.st.ResolveIncident(ctx, inc.ID, alert.ReasonRecovered)
+	if again, err := h.e.st.OpenIncident(ctx, h.checkID, "stale", []string{"eu"}, before); err != nil || again != nil {
+		t.Fatalf("stale verdict opened an incident: %+v %v", again, err)
+	}
+	// Closing by hand is org-scoped. (Fresh evidence opens a new one.)
+	inc, err := h.e.st.OpenIncident(ctx, h.checkID, "fresh", []string{"eu"}, time.Now())
+	if err != nil || inc == nil {
+		t.Fatalf("fresh verdict: %v %v", inc, err)
+	}
+	if err := h.e.st.CloseIncident(ctx, h.org.ID+1000, inc.ID); err != store.ErrNotFound {
+		t.Fatalf("closed another org's incident: %v", err)
+	}
+	if err := h.e.st.CloseIncident(ctx, h.org.ID, inc.ID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestExpectedLocationsKeepTheBar(t *testing.T) {
+	f := newAlertFixture(t)
+	ctx := context.Background()
+	if err := f.e.st.SetAlertRule(ctx, f.org.ID, store.AlertRule{CheckID: f.checkID, ChannelIDs: []int64{f.channel}, Failures: 1, Locations: 2}); err != nil {
+		t.Fatal(err)
+	}
+	// Two online agents in two regions; only eu reports (and fails).
+	tokens := map[string]string{}
+	for _, reg := range []string{"eu", "us"} {
+		tok := secret.NewToken(server.AgentTokenPrefix)
+		a, err := f.e.st.CreateAgent(ctx, &f.org.ID, reg, reg, secret.HashToken(tok))
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.e.st.TouchAgent(ctx, a.ID, "test", "h", nil)
+		tokens[reg] = tok
+	}
+	res := check.Result{RunID: "x1", CheckID: f.checkID, StartedAt: time.Now().UTC(), Error: "down"}
+	b, _ := json.Marshal(server.ResultsRequest{Results: []check.Result{res}})
+	agentReq(t, "POST", f.e.srv.URL+"/api/agent/v1/results", tokens["eu"], bytes.NewReader(b), nil).Body.Close()
+	f.e.server.EvaluateAlerts(ctx, time.Now().Add(time.Minute))
+	if inc, _ := f.e.st.ListIncidents(ctx, f.org.ID, f.checkID, 5); len(inc) != 0 {
+		t.Fatalf("one failing location opened an incident while two are expected: %+v", inc)
 	}
 }

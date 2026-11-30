@@ -130,6 +130,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /alerts/channels/{id}/delete", s.requireUser(s.handleDeleteChannel))
 	mux.HandleFunc("POST /alerts/channels/{id}/test", s.requireUser(s.handleTestChannel))
 	mux.HandleFunc("POST /alerts/channels/{id}/chats", s.requireUser(s.handleFindChats))
+	mux.HandleFunc("POST /incidents/{id}/close", s.requireUser(s.handleCloseIncident))
 
 	mux.HandleFunc("GET /agents", s.requireUser(s.handleAgents))
 	mux.HandleFunc("POST /agents", s.requireUser(s.handleCreateAgent))

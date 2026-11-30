@@ -67,8 +67,8 @@ func TestBrowserHeadersAndArtifacts(t *testing.T) {
 	// A failed run's screenshot and request log are stored apart from the
 	// result; a non-JPEG "screenshot" is dropped.
 	jpeg := append([]byte{0xFF, 0xD8, 0xFF, 0xE0}, bytes.Repeat([]byte{1}, 1000)...)
-	post := func(runID string, shot []byte) {
-		res := check.Result{RunID: runID, CheckID: id, StartedAt: time.Now().UTC(), Error: "assertion failed: x", StatusCode: 200,
+	post := func(runID string, shot []byte, startedAt time.Time, ok bool) {
+		res := check.Result{RunID: runID, CheckID: id, StartedAt: startedAt, OK: ok, Error: "assertion failed: x", StatusCode: 200,
 			Browser: &check.BrowserResult{FinalURL: "https://shop.example.com/", Screenshot: shot,
 				RequestLog: []check.RequestEntry{{URL: "https://shop.example.com/", Method: "GET", Type: "Document", Status: 200, DurationMS: 120},
 					{URL: "https://cdn.example.com/<x>.js", Type: "Script", Status: 404, StartMS: 130, DurationMS: 40}}}}
@@ -76,15 +76,23 @@ func TestBrowserHeadersAndArtifacts(t *testing.T) {
 		r := agentReq(t, "POST", e.srv.URL+"/api/agent/v1/results", tok, bytes.NewReader(body), nil)
 		r.Body.Close()
 	}
-	post("r1", jpeg)
-	post("r2", []byte("<svg onload=alert(1)>"))
+	now := time.Now().UTC()
+	post("r1", jpeg, now, false)
+	// Uploaded later but ran earlier (an agent draining its backlog).
+	post("r2", []byte("<svg onload=alert(1)>"), now.Add(-time.Hour), false)
+	// Passing runs keep no artifacts.
+	post("r3", jpeg, now.Add(-2*time.Hour), true)
 	results, _ := e.st.RecentResults(ctx, org.ID, id, 10)
-	if len(results) != 2 || !results[0].HasArtifacts || results[0].Browser.Screenshot != nil || results[0].Browser.RequestLog != nil {
+	if len(results) != 3 || results[2].HasArtifacts {
+		t.Fatalf("passing run kept artifacts: %+v", results)
+	}
+	results = results[:2]
+	if !results[0].HasArtifacts || results[0].Browser.Screenshot != nil || results[0].Browser.RequestLog != nil {
 		t.Fatalf("results: %+v", results)
 	}
-	r1, r2 := results[1], results[0] // newest first
+	r1, r2 := results[0], results[1] // by started_at: r1 ran later, r2 was uploaded later
 	if r1.ID > r2.ID {
-		r1, r2 = r2, r1
+		t.Fatal("expected r2 to be stored after r1")
 	}
 	a1, err := e.st.GetArtifacts(ctx, org.ID, id, r1.ID)
 	if err != nil || !bytes.Equal(a1.Screenshot, jpeg) || len(a1.RequestLog) != 2 {
@@ -108,7 +116,7 @@ func TestBrowserHeadersAndArtifacts(t *testing.T) {
 	}
 	b, _ := io.ReadAll(img.Body)
 	img.Body.Close()
-	if img.StatusCode != 200 || img.Header.Get("Content-Type") != "image/jpeg" || !bytes.Equal(b, jpeg) {
+	if img.StatusCode != 200 || img.Header.Get("Content-Type") != "image/jpeg" || !bytes.Equal(b, jpeg) || img.Header.Get("Cache-Control") != "no-store" {
 		t.Fatalf("screenshot: %d %s", img.StatusCode, img.Header.Get("Content-Type"))
 	}
 	if code, _ := get(t, alice, e.srv.URL+"/checks/"+itoa(id)+"/results/"+itoa(r2.ID)+"/screenshot.jpg"); code != http.StatusNotFound {
@@ -121,14 +129,27 @@ func TestBrowserHeadersAndArtifacts(t *testing.T) {
 		}
 	}
 
-	// Pruning keeps the newest artifacts per check.
+	// Pruning keeps the artifacts of the runs that ran last, whatever the
+	// upload order.
 	if n, err := e.st.PruneArtifacts(ctx, 1); err != nil || n != 1 {
 		t.Fatalf("prune: %d %v", n, err)
 	}
-	if _, err := e.st.GetArtifacts(ctx, org.ID, id, r1.ID); err != store.ErrNotFound {
-		t.Fatalf("old artifacts kept: %v", err)
+	if _, err := e.st.GetArtifacts(ctx, org.ID, id, r2.ID); err != store.ErrNotFound {
+		t.Fatalf("artifacts of the earlier run kept: %v", err)
 	}
-	if _, err := e.st.GetArtifacts(ctx, org.ID, id, r2.ID); err != nil {
-		t.Fatalf("newest artifacts pruned: %v", err)
+	if _, err := e.st.GetArtifacts(ctx, org.ID, id, r1.ID); err != nil {
+		t.Fatalf("artifacts of the latest run pruned: %v", err)
+	}
+
+	// Headers the browser refuses are rejected when saving.
+	form.Set("header_name", "Keep-Alive")
+	form["header_name"] = []string{"Keep-Alive"}
+	form["header_value"] = []string{"timeout=5"}
+	form["header_secret"] = []string{"0"}
+	form["header_ref"] = nil
+	resp, _ = alice.PostForm(e.srv.URL+"/checks/"+itoa(id), form)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("Keep-Alive header accepted: %d", resp.StatusCode)
 	}
 }

@@ -36,13 +36,15 @@ func (s *Store) GetArtifacts(ctx context.Context, orgID, checkID, resultID int64
 }
 
 // PruneArtifacts keeps the artifacts of the newest keep failed runs per
-// check and deletes older ones.
+// check (by when they ran, so a late upload cannot evict newer runs) and
+// deletes older ones.
 func (s *Store) PruneArtifacts(ctx context.Context, keep int) (int64, error) {
 	tag, err := s.pool.Exec(ctx, `
 		DELETE FROM result_artifacts a
 		USING (
-			SELECT result_id, row_number() OVER (PARTITION BY check_id ORDER BY result_id DESC) AS n
-			FROM result_artifacts
+			SELECT ra.result_id,
+			       row_number() OVER (PARTITION BY ra.check_id ORDER BY r.started_at DESC, ra.result_id DESC) AS n
+			FROM result_artifacts ra JOIN results r ON r.id = ra.result_id
 		) ranked
 		WHERE a.result_id = ranked.result_id AND ranked.n > $1`, keep)
 	return tag.RowsAffected(), err

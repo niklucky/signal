@@ -70,7 +70,8 @@ func (s *Store) InsertResults(ctx context.Context, a Agent, results []check.Resu
 			RETURNING id, check_id, agent_id, started_at
 		), artifacts AS (
 			INSERT INTO result_artifacts (result_id, check_id, screenshot, request_log)
-			SELECT id, check_id, $20, $21 FROM ins WHERE $20::bytea IS NOT NULL OR $21::jsonb IS NOT NULL
+			SELECT ins.id, ins.check_id, $20, $21 FROM ins JOIN checks c ON c.id = ins.check_id
+			WHERE ($20::bytea IS NOT NULL OR $21::jsonb IS NOT NULL) AND NOT $4 AND c.type = 'browser'
 		), dirty AS (
 			INSERT INTO rollup_dirty (check_id, agent_id, hour)
 			SELECT check_id, agent_id, `+hourExpr("started_at")+` FROM ins WHERE started_at < $18

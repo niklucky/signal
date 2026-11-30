@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/chromedp/cdproto/fetch"
+	"github.com/chromedp/cdproto/network"
 	"github.com/chromedp/chromedp"
 
 	"github.com/niklucky/signal/internal/check"
@@ -21,13 +22,19 @@ func enableHeaders(tab context.Context) error {
 // continueRequest resumes a paused request, adding the configured headers
 // only when it goes to the page's own origin. Redirects pause again with
 // their new URL, so a redirect to another origin gets no headers.
-func continueRequest(tab context.Context, e *fetch.EventRequestPaused, cfg *check.BrowserConfig) {
-	cont := fetch.ContinueRequest(e.RequestID)
-	if e.Request != nil && sameOrigin(e.Request.URL, cfg.URL) {
-		cont = cont.WithHeaders(mergeHeaders(e.Request.Headers, cfg.Headers))
+// If Chromium rejects the headers, the request is failed at once (never
+// left paused) and onReject is told why.
+func continueRequest(tab context.Context, e *fetch.EventRequestPaused, cfg *check.BrowserConfig, onReject func(error)) {
+	if e.Request == nil || !sameOrigin(e.Request.URL, cfg.URL) {
+		// Errors mean the page or browser went away; nothing to resume.
+		_ = chromedp.Run(tab, fetch.ContinueRequest(e.RequestID))
+		return
 	}
-	// Errors mean the page or browser went away; nothing to resume.
-	_ = chromedp.Run(tab, cont)
+	err := chromedp.Run(tab, fetch.ContinueRequest(e.RequestID).WithHeaders(mergeHeaders(e.Request.Headers, cfg.Headers)))
+	if err != nil && tab.Err() == nil {
+		onReject(err)
+		_ = chromedp.Run(tab, fetch.FailRequest(e.RequestID, network.ErrorReasonFailed))
+	}
 }
 
 // mergeHeaders returns the request's headers with the configured ones
@@ -52,12 +59,24 @@ func mergeHeaders(have map[string]any, add []check.Header) []*fetch.HeaderEntry 
 	return out
 }
 
-// sameOrigin compares scheme, host and port, with default ports explicit.
+// sameOrigin compares URLs the way the browser does: scheme, host and port
+// (default ports explicit). Hosts compare case-insensitively but otherwise
+// exactly, so "example.com." is a different origin from "example.com".
 func sameOrigin(a, b string) bool {
-	ua, err1 := url.Parse(a)
-	ub, err2 := url.Parse(b)
-	if err1 != nil || err2 != nil {
-		return false
+	oa, ok1 := browserOrigin(a)
+	ob, ok2 := browserOrigin(b)
+	return ok1 && ok2 && oa == ob
+}
+
+func browserOrigin(raw string) (string, bool) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return "", false
 	}
-	return strings.EqualFold(ua.Scheme, ub.Scheme) && hostPort(a) == hostPort(b)
+	scheme := strings.ToLower(u.Scheme)
+	port := u.Port()
+	if port == "" {
+		port = map[string]string{"http": "80", "https": "443", "ws": "80", "wss": "443"}[scheme]
+	}
+	return scheme + "://" + strings.ToLower(u.Hostname()) + ":" + port, true
 }

@@ -162,3 +162,21 @@ func TestResultQueueStripsArtifactsFirst(t *testing.T) {
 		t.Fatalf("size accounting off: %d != %d", sum, q.bytes)
 	}
 }
+
+func TestArtifactsWaitingForTheSenderAreBounded(t *testing.T) {
+	old := maxPendingArtifacts
+	maxPendingArtifacts = 1 << 20
+	defer func() { maxPendingArtifacts = old }()
+	a := &Agent{}
+	shot := make([]byte, 300<<10)
+	kept := 0
+	for range 10 {
+		r := a.admitArtifacts(check.Result{Browser: &check.BrowserResult{Screenshot: shot}})
+		if r.Browser.Screenshot != nil {
+			kept++
+		}
+	}
+	if kept != 3 || a.pendingArtifacts.Load() > maxPendingArtifacts {
+		t.Fatalf("kept %d screenshots, %d bytes pending", kept, a.pendingArtifacts.Load())
+	}
+}

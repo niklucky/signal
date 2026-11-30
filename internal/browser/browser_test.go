@@ -40,6 +40,10 @@ func browserSpec(url string, assertions ...check.Assertion) *check.Spec {
 func serve(t *testing.T, pages map[string]string) *httptest.Server {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/moved.png" {
+			http.Redirect(w, r, "/missing.png", http.StatusFound)
+			return
+		}
 		body, ok := pages[r.URL.Path]
 		if !ok {
 			http.NotFound(w, r)
@@ -519,7 +523,7 @@ func TestRunSendsHeadersOnlyToOwnOrigin(t *testing.T) {
 func TestRunKeepsArtifactsOfFailedRuns(t *testing.T) {
 	r := testRunner(t, true)
 	srv := serve(t, map[string]string{
-		"/": `<!doctype html><html><body style="background:#fff"><h1>Store</h1><img src="/missing.png"></body></html>`,
+		"/": `<!doctype html><html><body style="background:#fff"><h1>Store</h1><img src="/missing.png"><img src="/moved.png"></body></html>`,
 	})
 	res := r.Run(context.Background(), browserSpec(srv.URL+"/", check.Assertion{Source: check.SourceSelector, Path: "#buy", Op: check.OpExists}))
 	if res.OK {
@@ -540,6 +544,15 @@ func TestRunKeepsArtifactsOfFailedRuns(t *testing.T) {
 	}
 	if missing == nil || missing.Status != 404 || missing.DurationMS <= 0 {
 		t.Fatalf("missing.png entry: %+v", missing)
+	}
+	var redirected bool
+	for _, e := range b.RequestLog {
+		if strings.HasSuffix(e.URL, "/moved.png") && e.Status == http.StatusFound {
+			redirected = true
+		}
+	}
+	if !redirected {
+		t.Errorf("redirect hop without its status: %+v", b.RequestLog)
 	}
 
 	// Passing runs carry no artifacts.
@@ -565,5 +578,39 @@ func TestRunKeepsArtifactsOfFailedRuns(t *testing.T) {
 	res = r.Run(context.Background(), s)
 	if res.OK || !strings.HasPrefix(res.Error, "timeout") || len(res.Browser.Screenshot) == 0 {
 		t.Fatalf("timeout: %q, screenshot %d bytes", res.Error, len(res.Browser.Screenshot))
+	}
+}
+
+func TestRunFailsFastWhenHeadersAreRefused(t *testing.T) {
+	r := testRunner(t, true)
+	srv := serve(t, map[string]string{"/": `<!doctype html><p>x</p>`})
+	s := browserSpec(srv.URL + "/")
+	// Validation refuses this header; an older agent spec could still
+	// carry one, and the run must fail clearly rather than hang.
+	s.Browser.Headers = []check.Header{{Name: "Keep-Alive", Value: "timeout=5"}}
+	start := time.Now()
+	res := r.Run(context.Background(), s)
+	if res.OK || !strings.HasPrefix(res.Error, "the browser refused the check's headers") {
+		t.Fatalf("got ok=%v %q", res.OK, res.Error)
+	}
+	if d := time.Since(start); d > 8*time.Second {
+		t.Fatalf("took %s", d)
+	}
+}
+
+func TestSameOriginKeepsTrailingDot(t *testing.T) {
+	cases := []struct {
+		a, b string
+		want bool
+	}{
+		{"https://Example.com/x", "https://example.com:443/y", true},
+		{"https://example.com./", "https://example.com/", false},
+		{"http://example.com/", "https://example.com/", false},
+		{"https://example.com:8443/", "https://example.com/", false},
+	}
+	for _, c := range cases {
+		if got := sameOrigin(c.a, c.b); got != c.want {
+			t.Errorf("sameOrigin(%q, %q) = %v", c.a, c.b, got)
+		}
 	}
 }

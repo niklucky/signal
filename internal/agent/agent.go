@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/niklucky/signal/internal/browser"
@@ -68,6 +69,9 @@ type Agent struct {
 
 	etag      string
 	pollEvery time.Duration
+
+	// pendingArtifacts counts artifact bytes in the results channel.
+	pendingArtifacts atomic.Int64
 
 	mu   sync.Mutex
 	jobs map[int64]*job
@@ -365,12 +369,46 @@ func (a *Agent) runJob(ctx context.Context, s check.Spec) {
 		if !res.OK {
 			slog.Debug("check failed", "check_id", s.ID, "err", res.Error)
 		}
+		res = a.admitArtifacts(res)
 		select {
 		case a.results <- res:
 		case <-ctx.Done():
+			a.pendingArtifacts.Add(-artifactBytes(res))
 			return
 		}
 	}
+}
+
+// maxPendingArtifacts bounds screenshot and request-log bytes waiting in the
+// results channel (the sender's queue has its own budget).
+var maxPendingArtifacts int64 = 16 << 20
+
+func artifactBytes(r check.Result) int64 {
+	if r.Browser == nil {
+		return 0
+	}
+	n := int64(len(r.Browser.Screenshot))
+	for _, e := range r.Browser.RequestLog {
+		n += int64(len(e.URL)+len(e.Error)) + 64
+	}
+	return n
+}
+
+// admitArtifacts reserves room for a result's artifacts in the channel
+// budget, or drops them (keeping the result) when the budget is used up,
+// e.g. while the sender waits on an unreachable server.
+func (a *Agent) admitArtifacts(r check.Result) check.Result {
+	n := artifactBytes(r)
+	if n == 0 {
+		return r
+	}
+	if a.pendingArtifacts.Add(n) > maxPendingArtifacts {
+		a.pendingArtifacts.Add(-n)
+		b := *r.Browser
+		b.Screenshot, b.RequestLog = nil, nil
+		r.Browser = &b
+	}
+	return r
 }
 
 // sender batches results and posts them until the results channel closes.
@@ -407,6 +445,7 @@ func (a *Agent) sender() {
 				flush()
 				return
 			}
+			a.pendingArtifacts.Add(-artifactBytes(res))
 			if dropped := q.push(res); dropped > 0 {
 				slog.Warn("result buffer full, dropping oldest results", "dropped", dropped)
 			}

@@ -200,6 +200,22 @@ type collector struct {
 	failedCount   int
 
 	log requestLog // kept with failed runs
+	// headerErr is set when the browser refused the check's headers.
+	headerErr error
+}
+
+func (c *collector) headersRejected(err error) {
+	c.mu.Lock()
+	if c.headerErr == nil {
+		c.headerErr = err
+	}
+	c.mu.Unlock()
+}
+
+func (c *collector) headerError() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.headerErr
 }
 
 func newCollector(assertions []check.Assertion) *collector {
@@ -324,6 +340,9 @@ func (c *collector) handle(ev any) {
 		}
 		if e.Request == nil {
 			break
+		}
+		if e.RedirectResponse != nil {
+			c.log.response(e.RequestID, e.RedirectResponse.Status)
 		}
 		c.log.begin(e.RequestID, e.Request, e.Type)
 		doc := e.Type == network.ResourceTypeDocument
@@ -617,7 +636,7 @@ func (r *Runner) Run(ctx context.Context, s *check.Spec) (res check.Result) {
 		// Only the tab session enables Fetch (for the check's headers), so
 		// paused requests always belong to it.
 		if e, ok := ev.(*fetch.EventRequestPaused); ok {
-			go continueRequest(tab, e, cfg)
+			go continueRequest(tab, e, cfg, col.headersRejected)
 			return
 		}
 		col.handle(ev)
@@ -693,6 +712,10 @@ func (r *Runner) Run(ctx context.Context, s *check.Spec) (res check.Result) {
 	if navErr != nil {
 		if blocked(append(col.docURLs(), firstURL)...) {
 			return setBlocked()
+		}
+		if herr := col.headerError(); herr != nil {
+			res.Error = "the browser refused the check's headers: " + herr.Error()
+			return res
 		}
 		res.StatusCode = statusOf(resp)
 		res.Error = describeNavError(navErr, navCtx, timeout)

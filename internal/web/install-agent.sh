@@ -313,14 +313,31 @@ if [ -z "$BROWSER" ]; then
 fi
 BROWSER_BIN=""
 if [ "$BROWSER" = "true" ]; then
+	# Snap-packaged Chromium cannot run confined inside a system service.
+	# Ubuntu ships it as /snap/bin links to /usr/bin/snap and as wrapper
+	# scripts (the transitional chromium-browser package) that launch it.
+	is_snap() {
+		real="$(readlink -f "$1")"
+		case "$1" in /snap/*) return 0 ;; esac
+		case "$real" in /snap/* | */bin/snap) return 0 ;; esac
+		first=""
+		IFS= read -r first <"$real" 2>/dev/null || true
+		case "$first" in
+		'#!'*) grep -q snap "$real" && return 0 ;;
+		esac
+		return 1
+	}
+	# Every PATH entry is searched: a skipped Snap wrapper must not hide a
+	# usable browser later in PATH.
 	find_browser() {
-		for c in chromium chromium-browser google-chrome-stable google-chrome; do
-			p="$(command -v "$c" 2>/dev/null)" || continue
-			# Snap-packaged Chromium (Ubuntu's chromium-browser) cannot run
-			# confined inside a system service.
-			case "$(readlink -f "$p")" in /snap/*) continue ;; esac
-			echo "$p"
-			return 0
+		for c in chromium google-chrome-stable google-chrome chromium-browser; do
+			for dir in $(printf '%s' "${PATH:-/usr/bin:/bin}" | tr ':' ' '); do
+				p="$dir/$c"
+				if [ ! -f "$p" ] || [ ! -x "$p" ]; then continue; fi
+				is_snap "$p" && continue
+				echo "$p"
+				return 0
+			done
 		done
 		return 1
 	}
@@ -346,7 +363,10 @@ Environment=HOME=$AGENT_HOME
 StateDirectory=signal-agent"
 	MDWE="no"
 	NAMESPACES="user pid net"
-	SYSCALLS="~@clock @cpu-emulation @debug @module @obsolete @raw-io @reboot @swap"
+	# A deny-list: Chromium's sandbox needs syscalls outside @system-service
+	# (chroot, namespaces). Mounting, keyrings, io_uring, userfaultfd and
+	# BPF stay blocked.
+	SYSCALLS="~@clock @cpu-emulation @debug @keyring @module @obsolete @raw-io @reboot @swap mount umount2 pivot_root move_mount open_tree fsopen fsconfig fsmount fspick mount_setattr io_uring_setup io_uring_enter io_uring_register userfaultfd bpf"
 else
 	BROWSER_ENV=""
 	MDWE="yes"

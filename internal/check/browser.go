@@ -124,6 +124,18 @@ type BrowserResult struct {
 	RequestLog []RequestEntry `json:"request_log,omitempty"`
 }
 
+// browserRefusesHeader reports headers Chromium does not let a check set
+// (connection-level and proxy headers, and the browser's own Sec-*).
+func browserRefusesHeader(name string) bool {
+	n := strings.ToLower(name)
+	switch n {
+	case "connection", "content-length", "host", "keep-alive", "te", "trailer",
+		"transfer-encoding", "upgrade", "cookie2", "expect", "via":
+		return true
+	}
+	return strings.HasPrefix(n, "proxy-") || strings.HasPrefix(n, "sec-")
+}
+
 // browserSourceOps lists which operators each browser source supports.
 var browserSourceOps = map[string][]string{
 	SourceStatusCode:     {OpEq, OpNeq, OpIn, OpLt, OpLte, OpGt, OpGte},
@@ -177,6 +189,11 @@ func (c *BrowserConfig) problems() []string {
 		p = append(p, fmt.Sprintf("at most %d headers are allowed", MaxHeaders))
 	}
 	p = append(p, headerProblems(c.Headers)...)
+	for _, h := range c.Headers {
+		if browserRefusesHeader(h.Name) {
+			p = append(p, fmt.Sprintf("header %q cannot be set in a browser check", h.Name))
+		}
+	}
 	if len(c.WaitForSelector) > MaxSelector {
 		p = append(p, fmt.Sprintf("wait-for selector exceeds %d bytes", MaxSelector))
 	}

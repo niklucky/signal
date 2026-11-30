@@ -66,6 +66,7 @@ func (s *Server) handleResultArtifacts(w http.ResponseWriter, r *http.Request) {
 		s.storeErr(w, r, err)
 		return
 	}
+	w.Header().Set("Cache-Control", "no-store")
 	s.render(w, r, http.StatusOK, "result", c.Name+": failed run", "checks", artifactsPage{Check: c, Artifacts: a, Rows: waterfall(a.RequestLog)})
 }
 
@@ -84,7 +85,9 @@ func (s *Server) handleScreenshot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "image/jpeg")
-	w.Header().Set("Cache-Control", "private, max-age=3600")
+	// Never cached: the browser would serve it again after logout or to
+	// another account on the same profile, without the org check.
+	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Disposition", "inline")
 	w.Write(a.Screenshot)
 }

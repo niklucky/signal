@@ -347,6 +347,10 @@ func (s *Server) handleAgentResults(w http.ResponseWriter, r *http.Request) {
 		res.Error = clip(res.Error, maxErrorLen)
 		if res.Browser != nil {
 			sanitizeBrowser(res.Browser)
+			if res.OK {
+				// Artifacts are kept for failed runs only.
+				res.Browser.Screenshot, res.Browser.RequestLog = nil, nil
+			}
 		}
 		res.RunID = clip(res.RunID, 64)
 		if len(res.Assertions) > maxAssertionResults {

@@ -52,6 +52,14 @@ var templateFuncs = template.FuncMap{
 	},
 	"ms":   formatMS,
 	"join": strings.Join,
+	"hasID": func(ids []int64, id int64) bool {
+		for _, v := range ids {
+			if v == id {
+				return true
+			}
+		}
+		return false
+	},
 	"msp": func(v *float64) string {
 		if v == nil {
 			return "–"
@@ -87,7 +95,23 @@ var templateFuncs = template.FuncMap{
 	"online": func(t *time.Time) bool {
 		return t != nil && time.Since(*t) < 2*time.Minute
 	},
-	"datetime":  func(t time.Time) string { return t.UTC().Format("2006-01-02 15:04:05 UTC") },
+	"datetime": func(t time.Time) string { return t.UTC().Format("2006-01-02 15:04:05 UTC") },
+	// duration of an incident (ongoing when end is nil).
+	"duration": func(start time.Time, end *time.Time) string {
+		stop := time.Now()
+		if end != nil {
+			stop = *end
+		}
+		d := stop.Sub(start).Round(time.Second)
+		if d > time.Hour {
+			d = d.Round(time.Minute)
+		}
+		s := d.String()
+		if end == nil {
+			s += " so far"
+		}
+		return s
+	},
 	"date":      func(t time.Time) string { return t.UTC().Format("2006-01-02") },
 	"daysUntil": func(t time.Time) int { return int(time.Until(t).Hours() / 24) },
 	"bytes": func(n int64) string {

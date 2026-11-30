@@ -85,6 +85,22 @@
   </div>
   <button type="button" class="outline small-btn" data-add="assertions">Add assertion</button>
 
+  <h4>Alerts</h4>
+  {{if .Data.Channels}}
+  <fieldset class="regions">
+    {{range .Data.Channels}}
+    <label><input type="checkbox" name="alert_channel" value="{{.ID}}"{{if hasID $f.AlertChannels .ID}} checked{{end}}> {{.Name}} <span class="muted small">{{.Kind}}</span></label>
+    {{end}}
+  </fieldset>
+  {{else}}
+  <p class="muted small">No notification channels yet. <a href="/alerts">Add Telegram or a webhook</a> to get alerts.</p>
+  {{end}}
+  <div class="grid">
+    <label>Down after <input name="alert_failures" type="number" min="1" max="10" value="{{$f.AlertFailures}}" required> failed runs in a row</label>
+    <label>…in at least <input name="alert_locations" type="number" min="1" max="50" value="{{$f.AlertLocations}}" required> locations</label>
+  </div>
+  <p class="muted small">A location is a region (or an agent without one). If fewer locations run this check, all of them must fail. You get one notification when the check goes down and one when it recovers.</p>
+
   <hr>
   <button type="submit">{{if $f.ID}}Save changes{{else}}Create check{{end}}</button>
 </form>

@@ -1,0 +1,57 @@
+{{define "content"}}
+{{$f := .Data}}
+<div class="page-head">
+  <h2>{{if $f.ID}}{{$f.Name}}{{else if eq $f.Kind "webhook"}}New webhook{{else}}New Telegram channel{{end}}</h2>
+  <a href="/alerts" class="secondary">Back to alerts</a>
+</div>
+{{if $f.Errors}}
+<div class="error-box" role="alert"><ul>{{range $f.Errors}}<li>{{.}}</li>{{end}}</ul></div>
+{{end}}
+
+<form method="post" action="{{if $f.ID}}/alerts/channels/{{$f.ID}}{{else}}/alerts/channels{{end}}">
+  {{if not $f.ID}}<input type="hidden" name="kind" value="{{$f.Kind}}">{{end}}
+  <label>Name <input name="name" value="{{$f.Name}}" required maxlength="100" placeholder="{{if eq $f.Kind "webhook"}}Ops webhook{{else}}Team chat{{end}}"></label>
+  {{if eq $f.Kind "telegram"}}
+  <p class="muted small">Create a bot with <a href="https://t.me/BotFather" target="_blank" rel="noopener">@BotFather</a> (<code>/newbot</code>) and paste its token. It is encrypted and never shown again; leave it empty to keep the stored one.</p>
+  <label>Bot token{{with $f.BotName}} <span class="muted small">(@{{.}})</span>{{end}}
+    <input name="bot_token" autocomplete="off" {{if $f.HasToken}}placeholder="•••••• unchanged"{{else}}placeholder="123456789:AA…" required{{end}}>
+  </label>
+  <label>Chat ID <input name="chat_id" value="{{$f.ChatID}}" placeholder="pick below after messaging the bot" class="mono"></label>
+  {{else}}
+  <label>URL <input name="url" type="url" value="{{$f.URL}}" required placeholder="https://hooks.example.com/signal" class="mono"></label>
+  <label>Signing secret <input name="secret" autocomplete="off" {{if $f.HasSecret}}placeholder="•••••• unchanged"{{else}}placeholder="optional"{{end}}></label>
+  {{if $f.HasSecret}}<label><input type="checkbox" name="clear_secret" value="1"> Remove the signing secret</label>{{end}}
+  <p class="muted small">Signal POSTs JSON (<code>event</code>: <code>opened</code>, <code>resolved</code> or <code>test</code>; check, incident, locations, cause). With a secret, requests carry <code>X-Signal-Timestamp</code> and <code>X-Signal-Signature: sha256=HMAC(secret, timestamp + "." + body)</code>. Private and loopback addresses are refused.</p>
+  {{end}}
+  <button type="submit">{{if $f.ID}}Save{{else}}Add channel{{end}}</button>
+</form>
+
+{{if $f.ID}}
+{{if eq $f.Kind "telegram"}}
+<article>
+  <header><strong>Chat</strong></header>
+  <p class="small">Send your bot{{with $f.BotName}} <a href="https://t.me/{{.}}" target="_blank" rel="noopener">@{{.}}</a>{{end}} any message, or add it to a group and post there. Then find the chat:</p>
+  <form method="post" action="/alerts/channels/{{$f.ID}}/chats" class="inline"><button type="submit" class="outline">Find chats</button></form>
+  {{if $f.Chats}}
+  <ul class="chats">
+    {{range $f.Chats}}
+    <li>
+      <form method="post" action="/alerts/channels/{{$f.ID}}" class="inline">
+        <input type="hidden" name="name" value="{{$f.Name}}">
+        <input type="hidden" name="chat_id" value="{{.ID}}">
+        <button type="submit" class="outline secondary small-btn">Use</button> {{.Title}} <span class="muted small mono">{{.ID}}</span>
+      </form>
+    </li>
+    {{end}}
+  </ul>
+  {{end}}
+</article>
+{{end}}
+<div class="actions">
+  <form method="post" action="/alerts/channels/{{$f.ID}}/test" class="inline"><button type="submit" class="outline">Send test notification</button></form>
+  <form method="post" action="/alerts/channels/{{$f.ID}}/delete" class="inline" data-confirm="Delete this channel? Checks will stop notifying it.">
+    <button type="submit" class="outline danger">Delete</button>
+  </form>
+</div>
+{{end}}
+{{end}}

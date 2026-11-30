@@ -60,8 +60,8 @@ func (s *Store) InsertResults(ctx context.Context, a Agent, results []check.Resu
 		// cannot consume it before the new row is visible.
 		batch.Queue(`WITH ins AS (
 			INSERT INTO results
-				(check_id, agent_id, started_at, ok, status_code, error, total_ms, dns_ms, connect_ms, tls_ms, ttfb_ms, body_size, tls_expires_at, assertions, run_id, browser)
-			SELECT c.id, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $19
+				(check_id, agent_id, started_at, ok, status_code, error, total_ms, dns_ms, connect_ms, tls_ms, ttfb_ms, body_size, tls_expires_at, assertions, run_id, browser, check_revision)
+			SELECT c.id, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $19, $22
 			FROM checks c WHERE c.id = $1 AND ($16::bigint IS NULL OR c.org_id = $16)
 			  AND (cardinality(c.regions) = 0 OR $17::text = ANY (c.regions))
 			  AND $3 >= `+prunedBeforeSQL+` -- hours already pruned keep their archived rollups
@@ -80,7 +80,7 @@ func (s *Store) InsertResults(ctx context.Context, a Agent, results []check.Resu
 		SELECT count(*) FROM ins`,
 			r.CheckID, a.ID, r.StartedAt, r.OK, r.StatusCode, r.Error,
 			r.Timings.TotalMS, r.Timings.DNSMS, r.Timings.ConnectMS, r.Timings.TLSMS, r.Timings.TTFBMS,
-			r.BodySize, r.TLSExpiresAt, assertions, runID, a.OrgID, a.Region, lateBefore, browser, screenshot, requestLog)
+			r.BodySize, r.TLSExpiresAt, assertions, runID, a.OrgID, a.Region, lateBefore, browser, screenshot, requestLog, max(r.CheckRevision, 0))
 	}
 	stored := 0
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {

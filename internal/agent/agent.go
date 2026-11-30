@@ -362,6 +362,7 @@ func (a *Agent) runJob(ctx context.Context, s check.Spec) {
 			res = check.Run(ctx, &s, a.runOpts)
 		}
 		res.RunID = newRunID()
+		res.CheckRevision = s.Revision
 		<-sem
 		if ctx.Err() != nil {
 			return // check removed or agent stopping: the result is meaningless

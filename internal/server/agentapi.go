@@ -34,6 +34,11 @@ const (
 	maxPageBytes  = 4 << 20
 )
 
+// assignmentFormat is part of the snapshot (and ETag): bump it whenever the
+// spec payload changes for unchanged checks (e.g. a new field), so agents
+// refetch instead of reusing a cached assignment. v2: Spec.Revision.
+const assignmentFormat = "v2"
+
 // ChecksResponse is the body of GET /api/agent/v1/checks.
 type ChecksResponse struct {
 	PollIntervalSeconds int `json:"poll_interval_seconds"`
@@ -235,7 +240,7 @@ func (s *Server) handleAgentChecks(w http.ResponseWriter, r *http.Request) {
 			// The key fingerprint is part of the snapshot: fixing a wrong
 			// SIGNAL_SECRET_KEY changes it, so agents refetch the checks
 			// that could not be decrypted before.
-			sum := sha256.Sum256([]byte(dbSnapshot + "|" + s.box.KeyID()))
+			sum := sha256.Sum256([]byte(dbSnapshot + "|" + s.box.KeyID() + "|" + assignmentFormat))
 			resp.Snapshot = hex.EncodeToString(sum[:16])
 			etag := `"` + resp.Snapshot + `"`
 			w.Header().Set("ETag", etag)

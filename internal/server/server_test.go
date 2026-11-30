@@ -24,11 +24,15 @@ import (
 )
 
 type env struct {
-	st  *store.Store
-	srv *httptest.Server
+	st     *store.Store
+	srv    *httptest.Server
+	server *server.Server
 }
 
-func setup(t *testing.T) *env {
+func setup(t *testing.T) *env { return setupWith(t, nil) }
+
+// setupWith starts a server whose config tweak may change.
+func setupWith(t *testing.T, tweak func(*server.Config)) *env {
 	st := testdb.Open(t)
 	key := make([]byte, 32)
 	rand.Read(key)
@@ -36,13 +40,17 @@ func setup(t *testing.T) *env {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := server.New(server.Config{BaseURL: "https://signal.test", Version: "test", RetentionDays: 30}, st, box)
+	cfg := server.Config{BaseURL: "https://signal.test", Version: "test", RetentionDays: 30}
+	if tweak != nil {
+		tweak(&cfg)
+	}
+	s, err := server.New(cfg, st, box)
 	if err != nil {
 		t.Fatal(err)
 	}
 	ts := httptest.NewServer(s.Handler())
 	t.Cleanup(ts.Close)
-	return &env{st: st, srv: ts}
+	return &env{st: st, srv: ts, server: s}
 }
 
 // user creates an account and returns a logged-in client.

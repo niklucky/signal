@@ -19,6 +19,7 @@
     {{if .Session}}
     <ul>
       <li><a href="/"{{if eq .Nav "checks"}} aria-current="page"{{end}}>Checks</a></li>
+      <li><a href="/alerts"{{if eq .Nav "alerts"}} aria-current="page"{{end}}>Alerts</a></li>
       <li><a href="/agents"{{if eq .Nav "agents"}} aria-current="page"{{end}}>Agents</a></li>
       <li class="muted small">{{.Session.User.Email}}</li>
       <li><form method="post" action="/logout" class="inline"><button type="submit" class="outline secondary small-btn">Sign out</button></form></li>

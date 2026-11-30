@@ -76,6 +76,9 @@ type Spec struct {
 	TimeoutMS       int            `json:"timeout_ms"`
 	HTTP            *HTTPConfig    `json:"http,omitempty"`
 	Browser         *BrowserConfig `json:"browser,omitempty"`
+	// Revision is the check's version; agents echo it in results so that
+	// results of an older version (e.g. a previous URL) are told apart.
+	Revision int64 `json:"revision,omitempty"`
 }
 
 // Timings are phase durations of a request in milliseconds. Phases that did
@@ -100,15 +103,17 @@ type AssertionResult struct {
 type Result struct {
 	// RunID uniquely identifies one execution so a batch retried after a
 	// lost acknowledgement is not stored twice. Optional for old agents.
-	RunID        string            `json:"run_id,omitempty"`
-	CheckID      int64             `json:"check_id"`
-	StartedAt    time.Time         `json:"started_at"`
-	OK           bool              `json:"ok"`
-	Error        string            `json:"error,omitempty"`
-	StatusCode   int               `json:"status_code,omitempty"`
-	Timings      Timings           `json:"timings"`
-	BodySize     int64             `json:"body_size"`
-	TLSExpiresAt *time.Time        `json:"tls_expires_at,omitempty"`
-	Assertions   []AssertionResult `json:"assertions,omitempty"`
-	Browser      *BrowserResult    `json:"browser,omitempty"`
+	RunID   string `json:"run_id,omitempty"`
+	CheckID int64  `json:"check_id"`
+	// CheckRevision is the Spec.Revision the run used (0: unknown).
+	CheckRevision int64             `json:"check_revision,omitempty"`
+	StartedAt     time.Time         `json:"started_at"`
+	OK            bool              `json:"ok"`
+	Error         string            `json:"error,omitempty"`
+	StatusCode    int               `json:"status_code,omitempty"`
+	Timings       Timings           `json:"timings"`
+	BodySize      int64             `json:"body_size"`
+	TLSExpiresAt  *time.Time        `json:"tls_expires_at,omitempty"`
+	Assertions    []AssertionResult `json:"assertions,omitempty"`
+	Browser       *BrowserResult    `json:"browser,omitempty"`
 }

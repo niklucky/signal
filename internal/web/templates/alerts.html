@@ -1,0 +1,54 @@
+{{define "content"}}
+<div class="page-head">
+  <h2>Alerts</h2>
+  <div class="actions">
+    <a href="/alerts/channels/new?kind=telegram" role="button">Add Telegram</a>
+    <a href="/alerts/channels/new?kind=webhook" role="button" class="outline">Add webhook</a>
+  </div>
+</div>
+
+<article>
+  <header><strong>Channels</strong> <span class="muted small">· where notifications go; choose them per check under <em>Alerts</em> in the check form</span></header>
+  {{if .Data.Channels}}
+  <table>
+    <thead><tr><th>Name</th><th>Type</th><th>Destination</th></tr></thead>
+    <tbody>
+    {{range .Data.Channels}}
+    <tr>
+      <td><a href="/alerts/channels/{{.ID}}">{{.Name}}</a></td>
+      <td class="small">{{.Kind}}</td>
+      <td class="small mono">{{if eq .Kind "telegram"}}{{with .Telegram.BotName}}@{{.}}{{end}} → {{if .Telegram.ChatID}}chat {{.Telegram.ChatID}}{{else}}<span class="error">no chat yet</span>{{end}}{{else}}{{.Webhook.URL}}{{end}}</td>
+    </tr>
+    {{end}}
+    </tbody>
+  </table>
+  {{else}}<p class="muted">No channels yet. Add a Telegram bot or a webhook, then turn on alerts for your checks.</p>{{end}}
+</article>
+
+<article>
+  <header><strong>Incidents</strong> <span class="muted small">· a check is down when it fails in enough locations, as set in its alert rule</span></header>
+  {{if .Data.Incidents}}
+  <table class="striped">
+    <thead><tr><th>Check</th><th>Status</th><th>Started</th><th>Duration</th><th>Locations</th><th>Cause</th><th></th></tr></thead>
+    <tbody>
+    {{range .Data.Incidents}}{{template "incident-row" .}}{{end}}
+    </tbody>
+  </table>
+  {{else}}<p class="muted">No incidents.</p>{{end}}
+</article>
+{{end}}
+
+{{define "incident-row"}}
+<tr>
+  <td><a href="/checks/{{.CheckID}}">{{.CheckName}}</a></td>
+  <td>{{template "incident-status" .}}</td>
+  <td class="small" title="{{datetime .OpenedAt}}">{{ago .OpenedAt}}</td>
+  <td class="small">{{duration .OpenedAt .ResolvedAt}}</td>
+  <td class="small">{{join .Locations ", "}}</td>
+  <td class="small">{{.Cause}}</td>
+  <td>{{if not .ResolvedAt}}<form method="post" action="/incidents/{{.ID}}/close" class="inline" data-confirm="Close this incident? Its channels are told it was closed by hand.">
+    <input type="hidden" name="back" value="/alerts"><button type="submit" class="outline secondary small-btn">Close</button></form>{{end}}</td>
+</tr>
+{{end}}
+
+{{define "incident-status"}}{{if not .ResolvedAt}}<span class="badge down">open</span>{{else if or (eq .CloseReason "recovered") (eq .CloseReason "")}}<span class="badge up">recovered</span>{{else}}<span class="badge paused">closed: {{.CloseReason}}</span>{{end}}{{end}}

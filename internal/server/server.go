@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/niklucky/signal/internal/alert"
 	"github.com/niklucky/signal/internal/secret"
 	"github.com/niklucky/signal/internal/store"
 	"github.com/niklucky/signal/internal/web"
@@ -36,6 +37,12 @@ type Config struct {
 	// RollupRetentionDays keeps hourly rollups (used for long chart ranges).
 	RollupRetentionDays int
 	Version             string
+	// AllowPrivateWebhooks lets webhooks reach private and loopback
+	// addresses. Off by default: webhooks are sent from the server, next to
+	// its database.
+	AllowPrivateWebhooks bool
+	// TelegramAPI overrides the Telegram Bot API base URL (tests).
+	TelegramAPI string
 }
 
 // Server serves the UI and the agent API.
@@ -46,13 +53,18 @@ type Server struct {
 	pages         map[string]*template.Template
 	limiter       *loginLimiter
 	enrollLimiter *loginLimiter
+	sender        *alert.Sender
 }
 
 // New builds a server and parses templates.
 func New(cfg Config, st *store.Store, box *secret.Box) (*Server, error) {
 	s := &Server{cfg: cfg, store: st, box: box,
 		limiter:       newLoginLimiter(10, 15*time.Minute),
-		enrollLimiter: newLoginLimiter(20, 15*time.Minute)}
+		enrollLimiter: newLoginLimiter(20, 15*time.Minute),
+		sender:        alert.NewSender(cfg.AllowPrivateWebhooks)}
+	if cfg.TelegramAPI != "" {
+		s.sender.TelegramAPI = strings.TrimRight(cfg.TelegramAPI, "/")
+	}
 	if err := s.parseTemplates(); err != nil {
 		return nil, err
 	}
@@ -109,6 +121,16 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /checks/{id}/series.json", s.requireUser(s.handleCheckSeries))
 	mux.HandleFunc("GET /checks/{id}/results/{rid}", s.requireUser(s.handleResultArtifacts))
 	mux.HandleFunc("GET /checks/{id}/results/{rid}/screenshot.jpg", s.requireUser(s.handleScreenshot))
+
+	mux.HandleFunc("GET /alerts", s.requireUser(s.handleAlerts))
+	mux.HandleFunc("GET /alerts/channels/new", s.requireUser(s.handleNewChannel))
+	mux.HandleFunc("POST /alerts/channels", s.requireUser(s.handleCreateChannel))
+	mux.HandleFunc("GET /alerts/channels/{id}", s.requireUser(s.handleEditChannel))
+	mux.HandleFunc("POST /alerts/channels/{id}", s.requireUser(s.handleUpdateChannel))
+	mux.HandleFunc("POST /alerts/channels/{id}/delete", s.requireUser(s.handleDeleteChannel))
+	mux.HandleFunc("POST /alerts/channels/{id}/test", s.requireUser(s.handleTestChannel))
+	mux.HandleFunc("POST /alerts/channels/{id}/chats", s.requireUser(s.handleFindChats))
+	mux.HandleFunc("POST /incidents/{id}/close", s.requireUser(s.handleCloseIncident))
 
 	mux.HandleFunc("GET /agents", s.requireUser(s.handleAgents))
 	mux.HandleFunc("POST /agents", s.requireUser(s.handleCreateAgent))

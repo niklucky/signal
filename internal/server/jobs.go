@@ -108,6 +108,9 @@ func (s *Server) cleanup(ctx context.Context, now time.Time) {
 	if _, err := s.store.PruneArtifacts(ctx, store.ArtifactsPerCheck); err != nil {
 		slog.Error("artifact cleanup failed", "err", err)
 	}
+	if _, err := s.store.DeleteOldNotifications(ctx, now.AddDate(0, 0, -30)); err != nil {
+		slog.Error("notification cleanup failed", "err", err)
+	}
 	if _, err := s.store.DeleteExpiredSessions(ctx); err != nil {
 		slog.Error("session cleanup failed", "err", err)
 	}

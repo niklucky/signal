@@ -133,12 +133,12 @@ func (r *Runner) allocatorOptions(proxyAddr string) []chromedp.ExecAllocatorOpti
 		// chromedp's defaults allow popups; a page could open endless
 		// windows that nothing here watches.
 		chromedp.Flag("disable-popup-blocking", false),
-		// Keep iframes in the page's process, so this session sees their
-		// requests and errors (out-of-process frames would need their own
-		// sessions). Runs use a throwaway browser each, so cross-site
-		// isolation inside one run protects nothing of value.
-		chromedp.Flag("disable-features", "site-per-process,IsolateOrigins,Translate,BlinkGenPropertyTrees"),
-		chromedp.Flag("disable-site-isolation-trials", true),
+		// Keep site isolation (chromedp's defaults turn it off): a
+		// compromised renderer of a third-party frame must not reach the
+		// monitored site's data in the same run. Out-of-process frames are
+		// followed through their own sessions (frames.go).
+		chromedp.Flag("disable-features", "Translate,BlinkGenPropertyTrees"),
+		chromedp.Flag("site-per-process", true),
 		// Always explicit: without it chromedp silently adds --no-sandbox
 		// when the agent runs as root.
 		chromedp.Flag("no-sandbox", r.opts.NoSandbox),
@@ -602,14 +602,10 @@ func (r *Runner) Run(ctx context.Context, s *check.Spec) check.Result {
 		res.Error = "browser failed to start: " + err.Error()
 		return res
 	}
-	chromedp.ListenTarget(tab, func(ev any) {
-		if _, ok := ev.(*page.EventJavascriptDialogOpening); ok {
-			// alert()/confirm() would block the page; dismiss them.
-			go chromedp.Run(tab, page.HandleJavaScriptDialog(false))
-			return
-		}
-		col.handle(ev)
-	})
+	if err := newFrames(tab, col.handle).start(); err != nil {
+		res.Error = "browser setup: " + err.Error()
+		return res
+	}
 
 	br := &check.BrowserResult{}
 	res.Browser = br

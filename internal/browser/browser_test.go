@@ -433,3 +433,40 @@ func TestRunWaitsAgainAfterNavigation(t *testing.T) {
 		t.Fatalf("passed on the previous document's readiness: ok=%v %q title=%q", res.OK, res.Error, res.Browser.Title)
 	}
 }
+
+// TestRunFollowsCrossSiteFrames: with site isolation on, a cross-site
+// iframe runs in its own process; its errors, failed requests and loading
+// must still count.
+func TestRunFollowsCrossSiteFrames(t *testing.T) {
+	r := testRunner(t, true)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		switch r.URL.Path {
+		case "/frame":
+			fmt.Fprint(w, `<!doctype html><p>frame</p><script>fetch("/frame-missing"); setTimeout(() => { throw new Error("boom in frame") }, 0); console.error("frame console")</script>`)
+			w.(http.Flusher).Flush()
+			time.Sleep(1200 * time.Millisecond) // still loading
+			fmt.Fprint(w, `<p>end</p>`)
+		case "/":
+			_, port, _ := net.SplitHostPort(r.Host)
+			// localhost is a different site from 127.0.0.1.
+			fmt.Fprintf(w, `<!doctype html><p>main</p><iframe src="http://localhost:%s/frame"></iframe>`, port)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	s := browserSpec(srv.URL + "/")
+	s.Browser.WaitUntil = check.WaitNetworkIdle
+	res := r.Run(context.Background(), s)
+	if !res.OK {
+		t.Fatalf("run failed: %q", res.Error)
+	}
+	b := res.Browser
+	if b.JSErrorCount != 1 || b.ConsoleErrorCount < 1 || b.FailedRequestCount != 1 {
+		t.Errorf("frame events not collected: js=%d console=%d failed=%d %+v", b.JSErrorCount, b.ConsoleErrorCount, b.FailedRequestCount, b.FailedRequests)
+	}
+	if res.Timings.TotalMS < 1200 {
+		t.Errorf("network idle did not wait for the cross-site frame: %.0f ms", res.Timings.TotalMS)
+	}
+}

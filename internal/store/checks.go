@@ -31,14 +31,16 @@ type Check struct {
 	Regions   []string
 	CreatedAt time.Time
 	UpdatedAt time.Time
+	// Revision changes on every update (database trigger).
+	Revision int64
 }
 
-const checkCols = `id, org_id, name, type, enabled, interval_seconds, timeout_ms, config, regions, created_at, updated_at`
+const checkCols = `id, org_id, name, type, enabled, interval_seconds, timeout_ms, config, regions, created_at, updated_at, revision`
 
 func scanCheck(row interface{ Scan(...any) error }) (Check, error) {
 	var c Check
 	var cfg []byte
-	if err := row.Scan(&c.ID, &c.OrgID, &c.Name, &c.Type, &c.Enabled, &c.IntervalSeconds, &c.TimeoutMS, &cfg, &c.Regions, &c.CreatedAt, &c.UpdatedAt); err != nil {
+	if err := row.Scan(&c.ID, &c.OrgID, &c.Name, &c.Type, &c.Enabled, &c.IntervalSeconds, &c.TimeoutMS, &cfg, &c.Regions, &c.CreatedAt, &c.UpdatedAt, &c.Revision); err != nil {
 		return c, err
 	}
 	if c.Type == check.TypeBrowser {
@@ -62,7 +64,7 @@ func (c Check) configJSON() ([]byte, error) {
 // Spec returns the agent spec of the check, with its configuration as
 // stored (secret header values still encrypted).
 func (c Check) Spec() check.Spec {
-	s := check.Spec{ID: c.ID, Type: c.Type, IntervalSeconds: c.IntervalSeconds, TimeoutMS: c.TimeoutMS}
+	s := check.Spec{ID: c.ID, Type: c.Type, IntervalSeconds: c.IntervalSeconds, TimeoutMS: c.TimeoutMS, Revision: c.Revision}
 	if c.Type == check.TypeBrowser {
 		s.Browser = c.Browser
 	} else {

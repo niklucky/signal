@@ -204,11 +204,14 @@ type AlertTarget struct {
 	IntervalSeconds int
 	Rule            AlertRule
 	Open            *Incident
-	// EvidenceSince: only runs after this count. It is the latest of the
-	// check's last change (edit, pause/resume), the rule's last change and
-	// the last incident's close, so old failures cannot reopen an incident
-	// or page for a changed target.
+	// EvidenceSince: only runs received after this count. It is the latest
+	// of the check's last change (edit, pause/resume), the rule's last
+	// change and the last incident's close, so old failures cannot reopen
+	// an incident or page for a changed target.
 	EvidenceSince time.Time
+	// CheckUpdated and RuleUpdated identify the configuration a verdict
+	// was made for; transitions are refused if either changed since.
+	CheckUpdated, RuleUpdated time.Time
 }
 
 // AlertTargets returns enabled checks whose rule has channels, and checks
@@ -216,6 +219,7 @@ type AlertTarget struct {
 func (s *Store) AlertTargets(ctx context.Context) ([]AlertTarget, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT c.id, c.org_id, c.enabled, c.interval_seconds, ar.channel_ids, ar.failures, ar.locations,
+		       c.updated_at, ar.updated_at,
 		       greatest(c.updated_at, ar.updated_at,
 		                coalesce((SELECT max(p.resolved_at) FROM incidents p WHERE p.check_id = c.id), '-infinity')),
 		       i.id, i.opened_at, i.cause, i.locations
@@ -236,7 +240,7 @@ func (s *Store) AlertTargets(ctx context.Context) ([]AlertTarget, error) {
 		var cause *string
 		var locs []string
 		if err := rows.Scan(&t.CheckID, &t.OrgID, &t.Enabled, &t.IntervalSeconds, &t.Rule.ChannelIDs, &t.Rule.Failures, &t.Rule.Locations,
-			&t.EvidenceSince, &iid, &opened, &cause, &locs); err != nil {
+			&t.CheckUpdated, &t.RuleUpdated, &t.EvidenceSince, &iid, &opened, &cause, &locs); err != nil {
 			return nil, err
 		}
 		t.Rule.CheckID = t.CheckID
@@ -252,46 +256,84 @@ func (s *Store) AlertTargets(ctx context.Context) ([]AlertTarget, error) {
 // expected to run its checks.
 const onlineWithin = 3 * time.Minute
 
+// locationSQL names an agent's location: its region, or the agent itself
+// (by ID, as names are not unique) when it has none.
+const locationSQL = `CASE WHEN a.region <> '' THEN a.region ELSE 'agent ' || a.name || ' #' || a.id END`
+
+// eligibleSQL: agent a may run check c (org, regions, browser capability).
+const eligibleSQL = `(a.org_id = c.org_id OR a.org_id IS NULL)
+	AND (cardinality(c.regions) = 0 OR a.region = ANY (c.regions))
+	AND (c.type <> 'browser' OR 'browser' = ANY (a.capabilities))`
+
 // ExpectedLocations returns how many locations are expected to run a
-// check: those of online agents assigned to it (by org, region and, for
-// browser checks, capability).
+// check: those of online agents eligible to run it.
 func (s *Store) ExpectedLocations(ctx context.Context, checkID int64) (int, error) {
 	var n int
 	err := s.pool.QueryRow(ctx, `
-		SELECT count(DISTINCT CASE WHEN a.region <> '' THEN a.region ELSE 'agent ' || a.name END)
-		FROM checks c JOIN agents a ON (a.org_id = c.org_id OR a.org_id IS NULL)
-		WHERE c.id = $1 AND a.last_seen_at > now() - $2::interval
-		  AND (cardinality(c.regions) = 0 OR a.region = ANY (c.regions))
-		  AND (c.type <> 'browser' OR 'browser' = ANY (a.capabilities))`, checkID, onlineWithin.String()).Scan(&n)
+		SELECT count(DISTINCT `+locationSQL+`)
+		FROM checks c JOIN agents a ON `+eligibleSQL+`
+		WHERE c.id = $1 AND a.last_seen_at > now() - $2::interval`, checkID, onlineWithin.String()).Scan(&n)
 	return n, err
 }
 
-// RecentRuns returns each agent's newest runs of a check (at most perAgent
-// per agent) since a time, grouped by agent and newest first. Location is
-// the agent's region, or "agent <name>" when it has none.
-func (s *Store) RecentRuns(ctx context.Context, checkID int64, since time.Time, perAgent int) ([]alert.Run, error) {
+// RecentRuns returns, per eligible agent, its newest runs of the check's
+// current version (at most perAgent per agent) received within window and
+// after since, grouped by agent and newest first, with when the newest of
+// them arrived. Times are the server's (received_at), so agent clock skew
+// does not move the window.
+func (s *Store) RecentRuns(ctx context.Context, checkID int64, since time.Time, window time.Duration, perAgent int) ([]alert.Run, time.Time, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT agent_id, location, ok, error FROM (
-			SELECT r.agent_id, CASE WHEN a.region <> '' THEN a.region ELSE 'agent ' || a.name END AS location,
-			       r.ok, r.error, r.started_at,
+		SELECT agent_id, location, ok, error, received_at FROM (
+			SELECT r.agent_id, `+locationSQL+` AS location, r.ok, r.error, r.started_at, r.received_at,
 			       row_number() OVER (PARTITION BY r.agent_id ORDER BY r.started_at DESC) AS n
-			FROM results r JOIN agents a ON a.id = r.agent_id
-			WHERE r.check_id = $1 AND r.started_at > $2
-		) x WHERE n <= $3
-		ORDER BY agent_id, started_at DESC`, checkID, since, perAgent)
+			FROM results r JOIN checks c ON c.id = r.check_id JOIN agents a ON a.id = r.agent_id AND `+eligibleSQL+`
+			WHERE r.check_id = $1 AND r.received_at > greatest($2, now() - $3::interval)
+			  AND (r.check_revision = c.revision OR r.check_revision = 0)
+		) x WHERE n <= $4
+		ORDER BY agent_id, started_at DESC`, checkID, since, window.String(), perAgent)
 	if err != nil {
-		return nil, err
+		return nil, time.Time{}, err
 	}
 	defer rows.Close()
 	var out []alert.Run
+	var last time.Time
 	for rows.Next() {
 		var r alert.Run
-		if err := rows.Scan(&r.AgentID, &r.Location, &r.OK, &r.Error); err != nil {
-			return nil, err
+		var received time.Time
+		if err := rows.Scan(&r.AgentID, &r.Location, &r.OK, &r.Error, &received); err != nil {
+			return nil, last, err
+		}
+		if received.After(last) {
+			last = received
 		}
 		out = append(out, r)
 	}
-	return out, rows.Err()
+	return out, last, rows.Err()
+}
+
+// Verdict identifies what an evaluator saw: the configuration and the
+// newest result. Transitions made for it are refused if the check or its
+// rule changed, or a newer result arrived, in the meantime.
+type Verdict struct {
+	CheckUpdated, RuleUpdated time.Time
+	EvidenceSince             time.Time
+	LastReceived              time.Time
+}
+
+// stillCurrent reports whether v still describes the check (callers hold
+// its incident lock): same configuration, and no result arrived since
+// LastReceived whose outcome (ok) would argue against the transition.
+func stillCurrent(ctx context.Context, tx pgx.Tx, checkID int64, v Verdict, newerOK bool) (bool, error) {
+	var current bool
+	err := tx.QueryRow(ctx, `
+		SELECT c.enabled AND c.updated_at = $2 AND ar.updated_at = $3
+		       AND NOT EXISTS (SELECT 1 FROM results r WHERE r.check_id = c.id AND r.received_at > $4 AND r.ok = $5)
+		FROM checks c JOIN alert_rules ar ON ar.check_id = c.id WHERE c.id = $1`,
+		checkID, v.CheckUpdated, v.RuleUpdated, v.LastReceived, newerOK).Scan(&current)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	return current, err
 }
 
 // lockCheckIncidents serializes incident changes of one check across
@@ -303,9 +345,10 @@ func lockCheckIncidents(ctx context.Context, tx pgx.Tx, checkID int64) error {
 
 // OpenIncident opens an incident for a check and queues an "opened"
 // notification for each channel of its rule. Nothing happens if an
-// incident is open, or if one closed after evidenceSince: the verdict was
-// made from runs that a newer decision already superseded.
-func (s *Store) OpenIncident(ctx context.Context, checkID int64, cause string, locations []string, evidenceSince time.Time) (*Incident, error) {
+// incident is open, one closed after the verdict's evidence, or the
+// verdict is no longer current (configuration changed, or a passing
+// result arrived since).
+func (s *Store) OpenIncident(ctx context.Context, checkID int64, cause string, locations []string, v Verdict) (*Incident, error) {
 	var inc *Incident
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		if err := lockCheckIncidents(ctx, tx, checkID); err != nil {
@@ -313,7 +356,10 @@ func (s *Store) OpenIncident(ctx context.Context, checkID int64, cause string, l
 		}
 		var stale bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM incidents WHERE check_id = $1 AND (resolved_at IS NULL OR resolved_at > $2))`,
-			checkID, evidenceSince).Scan(&stale); err != nil || stale {
+			checkID, v.EvidenceSince).Scan(&stale); err != nil || stale {
+			return err
+		}
+		if ok, err := stillCurrent(ctx, tx, checkID, v, true); err != nil || !ok {
 			return err
 		}
 		var i Incident
@@ -324,13 +370,13 @@ func (s *Store) OpenIncident(ctx context.Context, checkID int64, cause string, l
 			SELECT c.id, $2, $3,
 			       coalesce((SELECT array_agg(n.id ORDER BY n.id) FROM notification_channels n
 			                 WHERE n.org_id = c.org_id AND n.id = ANY (ar.channel_ids)), '{}')
-			FROM checks c JOIN alert_rules ar ON ar.check_id = c.id WHERE c.id = $1
+			FROM checks c JOIN alert_rules ar ON ar.check_id = c.id WHERE c.id = $1 AND cardinality(ar.channel_ids) > 0
 			RETURNING id, check_id, opened_at, cause, locations, channel_ids,
 			          (SELECT name FROM checks WHERE id = $1), (SELECT coalesce(config->>'url', '') FROM checks WHERE id = $1)`,
 			checkID, cause, nonNil(locations)).
 			Scan(&i.ID, &i.CheckID, &i.OpenedAt, &i.Cause, &i.Locations, &channels, &i.CheckName, &checkURL)
 		if errors.Is(err, pgx.ErrNoRows) {
-			return nil // the check or its rule is gone
+			return nil // the check or its rule (channels) is gone
 		}
 		if err != nil {
 			return err
@@ -344,9 +390,12 @@ func (s *Store) OpenIncident(ctx context.Context, checkID int64, cause string, l
 }
 
 // ResolveIncident closes an open incident for a reason and queues a
-// "resolved" notification for the channels told it opened. It reports
-// whether the incident was open.
-func (s *Store) ResolveIncident(ctx context.Context, incidentID int64, reason string) (bool, error) {
+// "resolved" notification for the channels told it opened. For a recovery
+// verdict v (non-nil), it is refused if the verdict is no longer current
+// (configuration changed, or a failing result arrived since); a pause
+// close is refused if the check runs again. It reports whether the
+// incident was open and is now closed.
+func (s *Store) ResolveIncident(ctx context.Context, incidentID int64, reason string, v *Verdict) (bool, error) {
 	closed := false
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		var checkID int64
@@ -355,6 +404,17 @@ func (s *Store) ResolveIncident(ctx context.Context, incidentID int64, reason st
 		}
 		if err := lockCheckIncidents(ctx, tx, checkID); err != nil {
 			return err
+		}
+		switch {
+		case v != nil:
+			if ok, err := stillCurrent(ctx, tx, checkID, *v, false); err != nil || !ok {
+				return err
+			}
+		case reason == alert.ReasonPaused:
+			var enabled bool
+			if err := tx.QueryRow(ctx, `SELECT enabled FROM checks WHERE id = $1`, checkID).Scan(&enabled); err != nil || enabled {
+				return notFound(err)
+			}
 		}
 		var err error
 		closed, err = closeIncident(ctx, tx, incidentID, reason)
@@ -399,12 +459,14 @@ func (s *Store) CloseIncident(ctx context.Context, orgID, incidentID int64) erro
 	if !ok {
 		return ErrNotFound
 	}
-	_, err = s.ResolveIncident(ctx, incidentID, alert.ReasonManual)
+	_, err = s.ResolveIncident(ctx, incidentID, alert.ReasonManual, nil)
 	return err
 }
 
 // queueNotifications adds one notification per channel that still exists
-// in the event's check org, each carrying its message.
+// in the event's check org, each carrying its message and destination. A
+// close goes to the destination its incident's "opened" went to, even if
+// the channel was edited since.
 func queueNotifications(ctx context.Context, tx pgx.Tx, incidentID int64, channels []int64, ev alert.Event) error {
 	if len(channels) == 0 {
 		return nil
@@ -414,8 +476,11 @@ func queueNotifications(ctx context.Context, tx pgx.Tx, incidentID int64, channe
 		return err
 	}
 	_, err = tx.Exec(ctx, `
-		INSERT INTO notifications (org_id, channel_id, incident_key, event, payload)
-		SELECT n.org_id, n.id, $1, $3, $4
+		INSERT INTO notifications (org_id, channel_id, incident_key, check_key, event, payload, destination)
+		SELECT n.org_id, n.id, $1, $2, $3, $4,
+		       coalesce((SELECT o.destination FROM notifications o
+		                 WHERE o.incident_key = $1 AND o.channel_id = n.id AND o.event = 'opened' ORDER BY o.id LIMIT 1),
+		                n.config)
 		FROM notification_channels n JOIN checks c ON c.org_id = n.org_id
 		WHERE c.id = $2 AND n.id = ANY ($5)`, incidentID, ev.CheckID, ev.Kind, payload, channels)
 	return err
@@ -458,68 +523,79 @@ type Notification struct {
 // must exceed the longest send (sends time out well before).
 const NotificationLease = time.Minute
 
-// ClaimNotifications leases up to limit due notifications, at most one per
-// channel (a slow channel cannot hold up others), and never a "resolved"
-// while that incident's "opened" to the same channel is still pending, so
-// a channel cannot hear RECOVERED before DOWN.
-func (s *Store) ClaimNotifications(ctx context.Context, limit int) ([]Notification, error) {
-	rows, err := s.pool.Query(ctx, `
-		WITH candidates AS (
-			SELECT id FROM (
-				SELECT n.id, n.next_attempt_at,
-				       row_number() OVER (PARTITION BY n.channel_id ORDER BY n.next_attempt_at, n.id) AS rn
-				FROM notifications n
+// MaxInFlightPerOrg bounds an org's notifications being sent at once, so
+// one org's slow destinations cannot take every delivery worker.
+const MaxInFlightPerOrg = 4
+
+// ClaimNotification leases the next due notification, or returns nil.
+//
+// Fairness: the org with the fewest sends in flight goes first (then each
+// org's oldest due notification), an org with MaxInFlightPerOrg sends in
+// flight waits, and a channel with a send in flight waits. Order: a notification waits while an older one for
+// the same check and channel is pending (in flight, backing off, or not
+// yet due), so a channel cannot hear RECOVERED before DOWN, nor an old
+// incident's RECOVERED after a new incident's DOWN.
+func (s *Store) ClaimNotification(ctx context.Context) (*Notification, error) {
+	row := s.pool.QueryRow(ctx, `
+		WITH in_flight AS (
+			SELECT org_id, count(*) AS sending FROM notifications
+			WHERE status = 'pending' AND claimed_until > now()
+			GROUP BY org_id
+		), candidates AS (
+			SELECT id, row_number() OVER (ORDER BY sending, turn, next_attempt_at, id) AS pos FROM (
+				SELECT n.id, n.next_attempt_at, coalesce(f.sending, 0) AS sending,
+				       row_number() OVER (PARTITION BY n.org_id ORDER BY n.next_attempt_at, n.id) AS turn
+				FROM notifications n LEFT JOIN in_flight f ON f.org_id = n.org_id
 				WHERE n.status = 'pending' AND n.next_attempt_at <= now()
-				  AND NOT (n.event = 'resolved' AND EXISTS (
-				        SELECT 1 FROM notifications o
-				        WHERE o.incident_key = n.incident_key AND o.channel_id = n.channel_id
-				          AND o.event = 'opened' AND o.status = 'pending'))
-			) x WHERE rn = 1
-			ORDER BY next_attempt_at
-			LIMIT $1
+				  AND (n.claimed_until IS NULL OR n.claimed_until <= now())
+				  AND coalesce(f.sending, 0) < $2
+				  AND NOT EXISTS (SELECT 1 FROM notifications o
+				        WHERE o.status = 'pending' AND o.check_key = n.check_key AND o.channel_id = n.channel_id AND o.id < n.id)
+				  AND NOT EXISTS (SELECT 1 FROM notifications o
+				        WHERE o.status = 'pending' AND o.channel_id = n.channel_id AND o.claimed_until > now())
+			) x ORDER BY sending, turn, next_attempt_at, id
+			LIMIT 8
 		), due AS (
-			SELECT n.id FROM notifications n JOIN candidates USING (id)
+			SELECT n.id FROM notifications n JOIN candidates c USING (id)
 			WHERE n.status = 'pending' AND n.next_attempt_at <= now()
+			  AND (n.claimed_until IS NULL OR n.claimed_until <= now())
+			ORDER BY c.pos
+			LIMIT 1
 			FOR UPDATE OF n SKIP LOCKED
-		), claimed AS (
-			UPDATE notifications n SET attempts = n.attempts + 1, next_attempt_at = now() + $2::interval
-			FROM due WHERE n.id = due.id
-			RETURNING n.id, n.attempts, n.payload, n.channel_id
 		)
-		SELECT cl.id, cl.attempts, cl.payload, ch.id, ch.org_id, ch.name, ch.kind, ch.config, ch.created_at
-		FROM claimed cl JOIN notification_channels ch ON ch.id = cl.channel_id`, limit, NotificationLease.String())
+		UPDATE notifications n SET attempts = n.attempts + 1,
+		       claimed_until = now() + $1::interval, next_attempt_at = now() + $1::interval
+		FROM due, notification_channels ch
+		WHERE n.id = due.id AND ch.id = n.channel_id
+		RETURNING n.id, n.attempts, n.payload, n.destination, ch.id, ch.org_id, ch.name, ch.kind, ch.created_at`,
+		NotificationLease.String(), MaxInFlightPerOrg)
+	var n Notification
+	var payload, dest []byte
+	err := row.Scan(&n.ID, &n.Attempt, &payload, &dest, &n.Channel.ID, &n.Channel.OrgID, &n.Channel.Name, &n.Channel.Kind, &n.Channel.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []Notification
-	for rows.Next() {
-		var n Notification
-		var payload, cfg []byte
-		if err := rows.Scan(&n.ID, &n.Attempt, &payload,
-			&n.Channel.ID, &n.Channel.OrgID, &n.Channel.Name, &n.Channel.Kind, &cfg, &n.Channel.CreatedAt); err != nil {
-			return nil, err
-		}
-		if err := json.Unmarshal(payload, &n.Event); err != nil {
-			return nil, err
-		}
-		switch n.Channel.Kind {
-		case ChannelTelegram:
-			err = json.Unmarshal(cfg, &n.Channel.Telegram)
-		case ChannelWebhook:
-			err = json.Unmarshal(cfg, &n.Channel.Webhook)
-		}
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, n)
+	if err := json.Unmarshal(payload, &n.Event); err != nil {
+		return nil, err
 	}
-	return out, rows.Err()
+	switch n.Channel.Kind {
+	case ChannelTelegram:
+		err = json.Unmarshal(dest, &n.Channel.Telegram)
+	case ChannelWebhook:
+		err = json.Unmarshal(dest, &n.Channel.Webhook)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &n, nil
 }
 
 // NotificationSent marks a delivery done, if attempt still owns it.
 func (s *Store) NotificationSent(ctx context.Context, id int64, attempt int) error {
-	_, err := s.pool.Exec(ctx, `UPDATE notifications SET status = 'sent', sent_at = now(), last_error = ''
+	_, err := s.pool.Exec(ctx, `UPDATE notifications SET status = 'sent', sent_at = now(), last_error = '', claimed_until = NULL
 		WHERE id = $1 AND attempts = $2 AND status = 'pending'`, id, attempt)
 	return err
 }
@@ -529,11 +605,11 @@ func (s *Store) NotificationSent(ctx context.Context, id int64, attempt int) err
 // up on when giveUp.
 func (s *Store) NotificationFailed(ctx context.Context, id int64, attempt int, msg string, retryIn time.Duration, giveUp bool) error {
 	if giveUp {
-		_, err := s.pool.Exec(ctx, `UPDATE notifications SET status = 'failed', last_error = $3
+		_, err := s.pool.Exec(ctx, `UPDATE notifications SET status = 'failed', last_error = $3, claimed_until = NULL
 			WHERE id = $1 AND attempts = $2 AND status = 'pending'`, id, attempt, msg)
 		return err
 	}
-	_, err := s.pool.Exec(ctx, `UPDATE notifications SET next_attempt_at = now() + $4::interval, last_error = $3
+	_, err := s.pool.Exec(ctx, `UPDATE notifications SET next_attempt_at = now() + $4::interval, last_error = $3, claimed_until = NULL
 		WHERE id = $1 AND attempts = $2 AND status = 'pending'`, id, attempt, msg, retryIn.String())
 	return err
 }
@@ -572,6 +648,7 @@ func (s *Store) IncidentDeliveries(ctx context.Context, orgID, incidentID int64)
 // DeleteOldNotifications removes delivered or failed notifications older
 // than a time.
 func (s *Store) DeleteOldNotifications(ctx context.Context, before time.Time) (int64, error) {
-	tag, err := s.pool.Exec(ctx, `DELETE FROM notifications WHERE status <> 'pending' AND created_at < $1`, before)
+	tag, err := s.pool.Exec(ctx, `DELETE FROM notifications n WHERE n.status <> 'pending' AND n.created_at < $1
+		AND NOT EXISTS (SELECT 1 FROM incidents i WHERE i.id = n.incident_key AND i.resolved_at IS NULL)`, before)
 	return tag.RowsAffected(), err
 }

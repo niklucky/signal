@@ -21,12 +21,10 @@ var (
 	retryDelays = []time.Duration{30 * time.Second, 2 * time.Minute, 10 * time.Minute, 30 * time.Minute, time.Hour, 3 * time.Hour}
 )
 
-// Delivery bounds: notifications claimed per round (at most one per
-// channel) and sent concurrently, and rounds per tick.
-const (
-	deliverBatch  = 16
-	deliverRounds = 8
-)
+// deliverWorkers sends notifications concurrently; each claims the next
+// one as soon as it is free (store.ClaimNotification takes turns between
+// orgs and caps each org's sends in flight).
+const deliverWorkers = 8
 
 // RunAlerts evaluates alert rules and delivers notifications until ctx is
 // cancelled. Evaluation and delivery run independently, so slow or hanging
@@ -63,18 +61,15 @@ func (s *Server) EvaluateAlerts(ctx context.Context, now time.Time) {
 		if !t.Enabled {
 			// A paused check reports nothing: close its incident, saying why.
 			if t.Open != nil {
-				s.closeIncident(ctx, t, alert.ReasonPaused)
+				s.closeIncident(ctx, t, alert.ReasonPaused, nil)
 			}
 			continue
 		}
 		// Look back far enough for Failures runs per agent (plus slack for
-		// agents that report late), but never before EvidenceSince.
-		window := time.Duration(t.IntervalSeconds*(t.Rule.Failures+2)) * time.Second
-		since := now.Add(-max(window, 3*time.Minute))
-		if t.EvidenceSince.After(since) {
-			since = t.EvidenceSince
-		}
-		runs, err := s.store.RecentRuns(ctx, t.CheckID, since, t.Rule.Failures)
+		// agents that report late), but never before EvidenceSince. Both
+		// are server times (when results arrived).
+		window := max(time.Duration(t.IntervalSeconds*(t.Rule.Failures+2))*time.Second, 3*time.Minute)
+		runs, last, err := s.store.RecentRuns(ctx, t.CheckID, t.EvidenceSince, window, t.Rule.Failures)
 		if err != nil {
 			slog.Error("alert evaluation failed", "check_id", t.CheckID, "err", err)
 			continue
@@ -84,55 +79,52 @@ func (s *Server) EvaluateAlerts(ctx context.Context, now time.Time) {
 			slog.Error("alert evaluation failed", "check_id", t.CheckID, "err", err)
 			continue
 		}
+		verdict := store.Verdict{CheckUpdated: t.CheckUpdated, RuleUpdated: t.RuleUpdated, EvidenceSince: t.EvidenceSince, LastReceived: last}
 		v := alert.Evaluate(alert.Rule{Failures: t.Rule.Failures, Locations: t.Rule.Locations}, runs, expected)
 		switch {
 		case t.Open == nil && v.Down && len(t.Rule.ChannelIDs) > 0:
-			inc, err := s.store.OpenIncident(ctx, t.CheckID, clip(v.Cause, maxErrorLen), v.Failing, since)
+			inc, err := s.store.OpenIncident(ctx, t.CheckID, clip(v.Cause, maxErrorLen), v.Failing, verdict)
 			if err != nil {
 				slog.Error("opening incident failed", "check_id", t.CheckID, "err", err)
 			} else if inc != nil {
 				slog.Info("incident opened", "check_id", t.CheckID, "incident_id", inc.ID, "locations", v.Failing)
 			}
 		case t.Open != nil && v.RecoveredFrom(t.Open.Locations):
-			s.closeIncident(ctx, t, alert.ReasonRecovered)
+			s.closeIncident(ctx, t, alert.ReasonRecovered, &verdict)
 		}
 	}
 }
 
-func (s *Server) closeIncident(ctx context.Context, t store.AlertTarget, reason string) {
-	if ok, err := s.store.ResolveIncident(ctx, t.Open.ID, reason); err != nil {
+func (s *Server) closeIncident(ctx context.Context, t store.AlertTarget, reason string, v *store.Verdict) {
+	if ok, err := s.store.ResolveIncident(ctx, t.Open.ID, reason, v); err != nil {
 		slog.Error("closing incident failed", "check_id", t.CheckID, "err", err)
 	} else if ok {
 		slog.Info("incident closed", "check_id", t.CheckID, "incident_id", t.Open.ID, "reason", reason)
 	}
 }
 
-// DeliverNotifications sends due notifications: each round claims at most
-// one per channel and sends them concurrently, so one slow channel delays
-// only itself. Failures are retried with backoff.
+// DeliverNotifications sends due notifications with a pool of workers and
+// returns when none is left to claim. Failures are retried with backoff.
 func (s *Server) DeliverNotifications(ctx context.Context) {
-	for range deliverRounds {
-		batch, err := s.store.ClaimNotifications(ctx, deliverBatch)
-		if err != nil {
-			slog.Error("claiming notifications failed", "err", err)
-			return
-		}
-		if len(batch) == 0 {
-			return
-		}
-		var wg sync.WaitGroup
-		for _, n := range batch {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				s.deliver(ctx, n)
-			}()
-		}
-		wg.Wait()
-		if ctx.Err() != nil {
-			return
-		}
+	var wg sync.WaitGroup
+	for range deliverWorkers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for ctx.Err() == nil {
+				n, err := s.store.ClaimNotification(ctx)
+				if err != nil {
+					slog.Error("claiming notifications failed", "err", err)
+					return
+				}
+				if n == nil {
+					return
+				}
+				s.deliver(ctx, *n)
+			}
+		}()
 	}
+	wg.Wait()
 }
 
 func (s *Server) deliver(ctx context.Context, n store.Notification) {

@@ -1,6 +1,12 @@
 -- Alerting (M4a): notification channels per org, an alert rule per check,
 -- incidents, and an outbox of notifications to deliver.
 
+-- Alert evidence uses the server's clock (when a result arrived) and only
+-- results of the check's current version (0: an agent that does not say).
+ALTER TABLE results ADD COLUMN received_at timestamptz NOT NULL DEFAULT now();
+ALTER TABLE results ADD COLUMN check_revision bigint NOT NULL DEFAULT 0;
+CREATE INDEX results_check_received ON results (check_id, received_at DESC);
+
 CREATE TABLE notification_channels (
     id         bigserial PRIMARY KEY,
     org_id     bigint NOT NULL REFERENCES orgs (id) ON DELETE CASCADE,
@@ -49,8 +55,13 @@ CREATE TABLE notifications (
     org_id          bigint NOT NULL REFERENCES orgs (id) ON DELETE CASCADE,
     channel_id      bigint NOT NULL REFERENCES notification_channels (id) ON DELETE CASCADE,
     incident_key    bigint NOT NULL, -- the incident's id, kept after it is deleted
+    check_key       bigint NOT NULL, -- the check's id, kept after it is deleted
     event           text NOT NULL CHECK (event IN ('opened', 'resolved')),
     payload         jsonb NOT NULL,
+    -- The channel's destination when queued (secrets encrypted): editing a
+    -- channel does not redirect queued messages.
+    destination     jsonb NOT NULL,
+    claimed_until   timestamptz, -- in flight until then
     status          text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'sent', 'failed')),
     attempts        integer NOT NULL DEFAULT 0,
     next_attempt_at timestamptz NOT NULL DEFAULT now(),
@@ -60,3 +71,4 @@ CREATE TABLE notifications (
 );
 CREATE INDEX notifications_due ON notifications (next_attempt_at) WHERE status = 'pending';
 CREATE INDEX notifications_incident ON notifications (incident_key, channel_id);
+CREATE INDEX notifications_order ON notifications (check_key, channel_id, id) WHERE status = 'pending';

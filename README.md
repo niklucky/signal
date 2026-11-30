@@ -9,7 +9,7 @@ Small, self-hostable uptime and API monitoring with distributed agents.
 - **Multi-account**: every check belongs to an org. Shared agents run checks for everyone. Private agents run only their owner's checks.
 - **Small footprint**: Go and Postgres. A server-rendered UI with htmx and uPlot, embedded in the binary.
 
-> Status: early (milestone 4). Invites and account management are next. See [Roadmap](#roadmap).
+> Status: early (milestone 4). See [Roadmap](#roadmap).
 
 ## Architecture
 
@@ -82,6 +82,10 @@ Each run starts a fresh browser with a throwaway profile (no shared cookies or c
 
 By default agents **refuse to connect to private, loopback and link-local addresses** (including cloud metadata at 169.254.169.254). That protects hosts running shared agents from SSRF. To monitor internal services, start a *private* agent with `SIGNAL_ALLOW_PRIVATE_TARGETS=true`.
 
+## Team
+
+Accounts are created by invitation (or with `signal-server useradd` on the server). Under **Team**, an owner creates an invite link: it is shown once, works for 7 days and for one person, who creates an account (or signs in) and joins the org. The operator can do the same with `signal-server invite -org ID`. Owners manage members, roles and invites; members manage checks, agents and alerts. An org always keeps at least one owner. A user can belong to several orgs and switch between them under **Settings**, where they can also change their password (which signs out their other sessions).
+
 ## Alerts
 
 Add channels under **Alerts**, then choose them per check (new checks use all of the org's channels).
@@ -137,7 +141,7 @@ See [deploy/README.md](deploy/README.md). CI builds multi-arch images to `ghcr.i
 1. ~~**M1**: HTTP/API checks, assertions, single/multi agent, UI, auth.~~
 2. ~~**M2**: region selection per check, paginated check assignment, agent enrollment and install script (systemd), releases with provenance, hourly rollups and latency-by-region charts.~~
 3. ~~**M3**: browser checks with headless Chromium: JS errors, failed XHR/fetch, broken resources, DOM assertions, blank-page detection, Web Vitals, screenshot and request log on failure.~~
-4. **M4**: ~~alerting (Telegram, webhooks) with multi-region failure confirmation~~; invites and account management.
+4. ~~**M4**: alerting (Telegram, webhooks) with multi-region failure confirmation; invites and account management.~~
 
 ## License
 

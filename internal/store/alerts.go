@@ -358,7 +358,7 @@ func stillCurrent(ctx context.Context, tx pgx.Tx, checkID int64, v Verdict, newe
 // lockCheckIncidents serializes incident changes of one check across
 // evaluators and requests.
 func lockCheckIncidents(ctx context.Context, tx pgx.Tx, checkID int64) error {
-	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('signal.incidents'), ($1 % 2147483647)::int)`, checkID)
+	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('signal.incidents'), ($1::bigint % 2147483647)::int)`, checkID)
 	return err
 }
 

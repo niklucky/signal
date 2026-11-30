@@ -1,0 +1,74 @@
+{{define "content"}}
+{{$owner := .Session.Owner}}{{$me := .Session.User.ID}}
+<div class="page-head"><h2>Team · {{.Session.Org.Name}}</h2></div>
+
+{{with .Data.InviteLink}}
+<article class="notice">
+  <strong>Invite link</strong> <span class="muted small">· shown once; it works for 7 days, for one person</span>
+  <pre class="mono small copy">{{.}}</pre>
+  <p class="muted small">Send it privately. Whoever opens it can create an account (or sign in) and join this org.</p>
+</article>
+{{end}}
+
+<article>
+  <header><strong>Members</strong></header>
+  <table>
+    <thead><tr><th>Email</th><th>Role</th><th>Joined</th><th></th></tr></thead>
+    <tbody>
+    {{range .Data.Members}}
+    <tr>
+      <td>{{.Email}}{{if eq .UserID $me}} <span class="muted small">(you)</span>{{end}}</td>
+      <td>
+        {{if $owner}}
+        <form method="post" action="/team/members/{{.UserID}}/role" class="inline role-form"><input type="hidden" name="org" value="{{$.Session.Org.ID}}">
+          <select name="role" aria-label="Role">
+            <option value="member"{{if eq .Role "member"}} selected{{end}}>member</option>
+            <option value="owner"{{if eq .Role "owner"}} selected{{end}}>owner</option>
+          </select>
+          <button type="submit" class="outline secondary small-btn">Set</button>
+        </form>
+        {{else}}{{.Role}}{{end}}
+      </td>
+      <td class="small">{{date .JoinedAt}}</td>
+      <td>
+        {{if or $owner (eq .UserID $me)}}
+        <form method="post" action="/team/members/{{.UserID}}/remove" class="inline" data-confirm="{{if eq .UserID $me}}Leave this org?{{else}}Remove {{.Email}} from this org?{{end}}"><input type="hidden" name="org" value="{{$.Session.Org.ID}}">
+          <button type="submit" class="outline danger small-btn">{{if eq .UserID $me}}Leave{{else}}Remove{{end}}</button>
+        </form>
+        {{end}}
+      </td>
+    </tr>
+    {{end}}
+    </tbody>
+  </table>
+  <p class="muted small">Owners manage members, invites and the org. Members manage checks, agents and alerts.</p>
+</article>
+
+{{if $owner}}
+<article>
+  <header><strong>Invite someone</strong></header>
+  <form method="post" action="/team/invites" class="grid"><input type="hidden" name="org" value="{{$.Session.Org.ID}}">
+    <label>For <input name="note" maxlength="200" placeholder="name or email (a label for you)"></label>
+    <label>Role
+      <select name="role"><option value="member">member</option><option value="owner">owner</option></select>
+    </label>
+    <label>&nbsp;<button type="submit">Create invite link</button></label>
+  </form>
+  {{if .Data.Invites}}
+  <table>
+    <thead><tr><th>For</th><th>Role</th><th>Expires</th><th></th></tr></thead>
+    <tbody>
+    {{range .Data.Invites}}
+    <tr>
+      <td>{{if .Note}}{{.Note}}{{else}}<span class="muted">–</span>{{end}}</td>
+      <td>{{.Role}}</td>
+      <td class="small">{{until .ExpiresAt}}</td>
+      <td><form method="post" action="/team/invites/{{.ID}}/revoke" class="inline"><input type="hidden" name="org" value="{{$.Session.Org.ID}}"><button type="submit" class="outline secondary small-btn">Revoke</button></form></td>
+    </tr>
+    {{end}}
+    </tbody>
+  </table>
+  {{end}}
+</article>
+{{end}}
+{{end}}

@@ -1,0 +1,44 @@
+{{define "content"}}
+<div class="page-head"><h2>Settings</h2></div>
+{{with .Data.Error}}<div class="error-box" role="alert">{{.}}</div>{{end}}
+
+<article>
+  <header><strong>Your orgs</strong></header>
+  <table>
+    <tbody>
+    {{range .Data.Orgs}}
+    <tr>
+      <td>{{.Org.Name}}</td>
+      <td class="small muted">{{.Role}}</td>
+      <td>{{if eq .Org.ID $.Session.Org.ID}}<span class="badge up">current</span>{{else}}
+        <form method="post" action="/orgs/{{.Org.ID}}/switch" class="inline"><button type="submit" class="outline small-btn">Switch</button></form>{{end}}</td>
+    </tr>
+    {{end}}
+    </tbody>
+  </table>
+</article>
+
+{{if .Session.Owner}}
+<article>
+  <header><strong>Org</strong></header>
+  <form method="post" action="/settings/org" class="grid"><input type="hidden" name="org" value="{{.Session.Org.ID}}">
+    <label>Name <input name="name" value="{{.Session.Org.Name}}" required maxlength="100"></label>
+    <label>&nbsp;<button type="submit">Rename</button></label>
+  </form>
+</article>
+{{end}}
+
+<article>
+  <header><strong>Password</strong> <span class="muted small">· {{.Session.User.Email}}</span></header>
+  <form method="post" action="/settings/password">
+    <input type="hidden" name="username" value="{{.Session.User.Email}}" autocomplete="username">
+    <label>Current password <input type="password" name="current" autocomplete="current-password" required></label>
+    <div class="grid">
+      <label>New password <input type="password" name="new" autocomplete="new-password" minlength="10" maxlength="72" required></label>
+      <label>Repeat <input type="password" name="confirm" autocomplete="new-password" minlength="10" maxlength="72" required></label>
+    </div>
+    <button type="submit">Change password</button>
+  </form>
+  <p class="muted small">Changing it signs you out everywhere else.</p>
+</article>
+{{end}}

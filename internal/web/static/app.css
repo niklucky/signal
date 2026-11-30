@@ -86,3 +86,6 @@ footer { margin-top: 2rem; }
 .error-notice { border-left: 4px solid #d64545; }
 .chats { list-style: none; padding: 0; }
 .chats li { list-style: none; margin: .25rem 0; }
+.copy { white-space: pre-wrap; word-break: break-all; user-select: all; }
+.role-form { display: flex; gap: .25rem; align-items: center; }
+.role-form select { margin: 0; width: auto; }

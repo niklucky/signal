@@ -20,7 +20,7 @@
       <td>{{.Email}}{{if eq .UserID $me}} <span class="muted small">(you)</span>{{end}}</td>
       <td>
         {{if $owner}}
-        <form method="post" action="/team/members/{{.UserID}}/role" class="inline role-form">
+        <form method="post" action="/team/members/{{.UserID}}/role" class="inline role-form"><input type="hidden" name="org" value="{{$.Session.Org.ID}}">
           <select name="role" aria-label="Role">
             <option value="member"{{if eq .Role "member"}} selected{{end}}>member</option>
             <option value="owner"{{if eq .Role "owner"}} selected{{end}}>owner</option>
@@ -32,7 +32,7 @@
       <td class="small">{{date .JoinedAt}}</td>
       <td>
         {{if or $owner (eq .UserID $me)}}
-        <form method="post" action="/team/members/{{.UserID}}/remove" class="inline" data-confirm="{{if eq .UserID $me}}Leave this org?{{else}}Remove {{.Email}} from this org?{{end}}">
+        <form method="post" action="/team/members/{{.UserID}}/remove" class="inline" data-confirm="{{if eq .UserID $me}}Leave this org?{{else}}Remove {{.Email}} from this org?{{end}}"><input type="hidden" name="org" value="{{$.Session.Org.ID}}">
           <button type="submit" class="outline danger small-btn">{{if eq .UserID $me}}Leave{{else}}Remove{{end}}</button>
         </form>
         {{end}}
@@ -47,7 +47,7 @@
 {{if $owner}}
 <article>
   <header><strong>Invite someone</strong></header>
-  <form method="post" action="/team/invites" class="grid">
+  <form method="post" action="/team/invites" class="grid"><input type="hidden" name="org" value="{{$.Session.Org.ID}}">
     <label>For <input name="note" maxlength="200" placeholder="name or email (a label for you)"></label>
     <label>Role
       <select name="role"><option value="member">member</option><option value="owner">owner</option></select>
@@ -63,7 +63,7 @@
       <td>{{if .Note}}{{.Note}}{{else}}<span class="muted">–</span>{{end}}</td>
       <td>{{.Role}}</td>
       <td class="small">{{until .ExpiresAt}}</td>
-      <td><form method="post" action="/team/invites/{{.ID}}/revoke" class="inline"><button type="submit" class="outline secondary small-btn">Revoke</button></form></td>
+      <td><form method="post" action="/team/invites/{{.ID}}/revoke" class="inline"><input type="hidden" name="org" value="{{$.Session.Org.ID}}"><button type="submit" class="outline secondary small-btn">Revoke</button></form></td>
     </tr>
     {{end}}
     </tbody>

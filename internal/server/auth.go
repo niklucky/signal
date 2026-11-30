@@ -107,18 +107,22 @@ func (s *Server) checkPassword(r *http.Request, hash, password string) bool {
 	return bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)) == nil
 }
 
-// startSession signs a user in to an org.
+// startSession signs a just-created user in to an org.
 func (s *Server) startSession(w http.ResponseWriter, r *http.Request, userID, orgID int64) error {
 	token := secret.NewToken("")
 	expires := time.Now().Add(sessionTTL)
 	if err := s.store.CreateSession(r.Context(), secret.HashToken(token), userID, orgID, expires); err != nil {
 		return err
 	}
+	s.setSessionCookie(w, token, expires)
+	return nil
+}
+
+func (s *Server) setSessionCookie(w http.ResponseWriter, token string, expires time.Time) {
 	http.SetCookie(w, &http.Cookie{
 		Name: s.sessionCookieName(), Value: token, Path: "/", Expires: expires,
 		HttpOnly: true, Secure: s.cfg.CookieSecure, SameSite: http.SameSiteLaxMode,
 	})
-	return nil
 }
 
 // clearSession ends the request's session and removes its cookie.
@@ -173,14 +177,28 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	org, err := s.store.DefaultOrg(r.Context(), u.ID)
-	if err != nil {
-		s.storeErr(w, r, err)
+	if errors.Is(err, store.ErrNotFound) {
+		s.limiter.reset(ip)
+		s.render(w, r, http.StatusForbidden, "login", "Sign in", "", map[string]string{"Email": email, "Next": next,
+			"Error": "Your account is not in any org any more. Open an invite link and sign in there to join one."})
 		return
 	}
-	if err := s.startSession(w, r, u.ID, org.ID); err != nil {
+	if err != nil {
 		s.serverError(w, r, err)
 		return
 	}
+	token := secret.NewToken("")
+	expires := time.Now().Add(sessionTTL)
+	err = s.store.CreateSessionVerified(r.Context(), secret.HashToken(token), u.ID, org.ID, u.PasswordHash, expires)
+	if errors.Is(err, store.ErrStaleCredentials) {
+		fail("Invalid email or password.")
+		return
+	}
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	s.setSessionCookie(w, token, expires)
 	s.limiter.reset(ip)
 	http.Redirect(w, r, next, http.StatusSeeOther)
 }

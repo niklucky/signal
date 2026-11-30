@@ -144,6 +144,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /invite/{token}", s.handleInvitePage)
 	mux.HandleFunc("POST /invite/{token}/accept", s.requireUser(s.handleAcceptInvite))
 	mux.HandleFunc("POST /invite/{token}/signup", s.handleInviteSignup)
+	mux.HandleFunc("POST /invite/{token}/signin", s.handleInviteSignin)
 
 	mux.HandleFunc("GET /agents", s.requireUser(s.handleAgents))
 	mux.HandleFunc("POST /agents", s.requireUser(s.handleCreateAgent))

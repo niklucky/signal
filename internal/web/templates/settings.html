@@ -21,7 +21,7 @@
 {{if .Session.Owner}}
 <article>
   <header><strong>Org</strong></header>
-  <form method="post" action="/settings/org" class="grid">
+  <form method="post" action="/settings/org" class="grid"><input type="hidden" name="org" value="{{.Session.Org.ID}}">
     <label>Name <input name="name" value="{{.Session.Org.Name}}" required maxlength="100"></label>
     <label>&nbsp;<button type="submit">Rename</button></label>
   </form>

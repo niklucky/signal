@@ -7,10 +7,16 @@ import (
 	"net/http/cookiejar"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/niklucky/signal/internal/check"
+	"github.com/niklucky/signal/internal/secret"
+	"github.com/niklucky/signal/internal/server"
 	"github.com/niklucky/signal/internal/store"
 )
 
@@ -21,9 +27,18 @@ func newClient(t *testing.T) *http.Client {
 
 var inviteRe = regexp.MustCompile(`https://signal\.test(/invite/sig_invite_[A-Za-z0-9_-]+)`)
 
-func createInvite(t *testing.T, e *env, owner *http.Client, role string) string {
+// orgForm adds the org a form was rendered for.
+func orgForm(org store.Org, v url.Values) url.Values {
+	if v == nil {
+		v = url.Values{}
+	}
+	v.Set("org", strconv.FormatInt(org.ID, 10))
+	return v
+}
+
+func createInvite(t *testing.T, e *env, owner *http.Client, org store.Org, role string) string {
 	t.Helper()
-	_, page := postForm(t, owner, e.srv.URL+"/team/invites", url.Values{"note": {"new person"}, "role": {role}})
+	_, page := postForm(t, owner, e.srv.URL+"/team/invites", orgForm(org, url.Values{"note": {"new person"}, "role": {role}}))
 	m := inviteRe.FindStringSubmatch(page)
 	if m == nil {
 		t.Fatal("no invite link on the page")
@@ -45,7 +60,7 @@ func TestTeamAndInvites(t *testing.T) {
 	}
 
 	// A new person signs up through an invite and lands in alice's org.
-	link := createInvite(t, e, alice, "member")
+	link := createInvite(t, e, alice, org, "member")
 	carol := newClient(t)
 	code, page := get(t, carol, e.srv.URL+link)
 	if code != 200 || !strings.Contains(page, "Join alice@example.com") {
@@ -68,7 +83,7 @@ func TestTeamAndInvites(t *testing.T) {
 	}
 
 	// Members cannot manage the team.
-	resp, _ = postForm(t, carol, e.srv.URL+"/team/invites", url.Values{"role": {"owner"}})
+	resp, _ = postForm(t, carol, e.srv.URL+"/team/invites", orgForm(org, url.Values{"role": {"owner"}}))
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("member created an invite: %d", resp.StatusCode)
 	}
@@ -82,13 +97,13 @@ func TestTeamAndInvites(t *testing.T) {
 			aliceID = m.UserID
 		}
 	}
-	resp, _ = postForm(t, carol, e.srv.URL+"/team/members/"+itoa(aliceID)+"/remove", nil)
+	resp, _ = postForm(t, carol, e.srv.URL+"/team/members/"+itoa(aliceID)+"/remove", orgForm(org, nil))
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("member removed the owner: %d", resp.StatusCode)
 	}
 
 	// An existing account joins with "Join as" and can switch orgs.
-	link = createInvite(t, e, alice, "member")
+	link = createInvite(t, e, alice, org, "member")
 	if _, page := get(t, bob, e.srv.URL+link); !strings.Contains(page, "Join as bob@example.com") {
 		t.Fatal("signed-in user is not offered to join")
 	}
@@ -113,19 +128,19 @@ func TestTeamAndInvites(t *testing.T) {
 	}
 
 	// The last owner can be neither demoted nor removed.
-	postForm(t, alice, e.srv.URL+"/team/members/"+itoa(aliceID)+"/role", url.Values{"role": {"member"}})
+	postForm(t, alice, e.srv.URL+"/team/members/"+itoa(aliceID)+"/role", orgForm(org, url.Values{"role": {"member"}}))
 	if m, _ := e.st.ListMembers(ctx, org.ID); m[0].Email != "alice@example.com" || m[0].Role != store.RoleOwner {
 		t.Fatalf("last owner demoted: %+v", m)
 	}
 	// Promote carol, then alice may step down.
-	postForm(t, alice, e.srv.URL+"/team/members/"+itoa(carolID)+"/role", url.Values{"role": {"owner"}})
-	postForm(t, alice, e.srv.URL+"/team/members/"+itoa(aliceID)+"/role", url.Values{"role": {"member"}})
-	if resp, _ := postForm(t, alice, e.srv.URL+"/team/invites", nil); resp.StatusCode != http.StatusForbidden {
+	postForm(t, alice, e.srv.URL+"/team/members/"+itoa(carolID)+"/role", orgForm(org, url.Values{"role": {"owner"}}))
+	postForm(t, alice, e.srv.URL+"/team/members/"+itoa(aliceID)+"/role", orgForm(org, url.Values{"role": {"member"}}))
+	if resp, _ := postForm(t, alice, e.srv.URL+"/team/invites", orgForm(org, nil)); resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("demoted owner still manages invites: %d", resp.StatusCode)
 	}
 
 	// Removing a member ends their sessions in the org at once.
-	postForm(t, carol, e.srv.URL+"/team/members/"+itoa(aliceID)+"/remove", nil)
+	postForm(t, carol, e.srv.URL+"/team/members/"+itoa(aliceID)+"/remove", orgForm(org, nil))
 	if resp, err := alice.Get(e.srv.URL + "/checks/" + itoa(c.ID)); err != nil || resp.Request.URL.Path != "/login" {
 		t.Fatal("removed member still has access")
 	} else {
@@ -133,9 +148,9 @@ func TestTeamAndInvites(t *testing.T) {
 	}
 
 	// Revoked invites stop working.
-	link = createInvite(t, e, carol, "member")
+	link = createInvite(t, e, carol, org, "member")
 	inv, _ := e.st.ListInvites(ctx, org.ID)
-	postForm(t, carol, e.srv.URL+"/team/invites/"+itoa(inv[0].ID)+"/revoke", nil)
+	postForm(t, carol, e.srv.URL+"/team/invites/"+itoa(inv[0].ID)+"/revoke", orgForm(org, nil))
 	if code, _ := get(t, newClient(t), e.srv.URL+link); code != http.StatusNotFound {
 		t.Fatalf("revoked invite works: %d", code)
 	}
@@ -178,5 +193,161 @@ func TestPasswordChangeAndLoginNext(t *testing.T) {
 	resp.Body.Close()
 	if resp.Request.URL.Query().Get("next") != "/team" {
 		t.Fatalf("login redirect lacks next: %s", resp.Request.URL)
+	}
+}
+
+func TestSafeNext(t *testing.T) {
+	for raw, want := range map[string]string{
+		"/settings":            "/settings",
+		"/checks/1?range=7d":   "/checks/1?range=7d",
+		"/a/../../x":           "/x",
+		"/./\\evil.com":        "/",
+		"/../\\evil.com":       "/",
+		"/%5Cevil.com":         "/",
+		"//evil.com":           "/",
+		"/%2F/evil.com":        "/evil.com",
+		"https://evil.com/":    "/",
+		"/\tevil":              "/",
+		"evil.com":             "/",
+		"/invite/sig_invite_x": "/invite/sig_invite_x",
+	} {
+		if got := server.SafeNext(raw); got != want {
+			t.Errorf("safeNext(%q) = %q, want %q", raw, got, want)
+		}
+	}
+}
+
+func TestAccountEdgeCases(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	alice, org := e.user(t, "alice@example.com")
+	bob, _ := e.user(t, "bob@example.com")
+
+	// Dan joins only through an invite; when alice removes him he belongs
+	// to no org at all.
+	link := createInvite(t, e, alice, org, "member")
+	postForm(t, newClient(t), e.srv.URL+link+"/signup", url.Values{"email": {"dan@example.com"}, "password": {"correct horse battery"}, "confirm": {"correct horse battery"}})
+	danUser, err := e.st.UserByEmail(ctx, "dan@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	postForm(t, alice, e.srv.URL+"/team/members/"+itoa(danUser.ID)+"/remove", orgForm(org, nil))
+	if orgs, _ := e.st.ListUserOrgs(ctx, danUser.ID); len(orgs) != 0 {
+		t.Fatalf("dan still in %+v", orgs)
+	}
+	// Bob joins alice's org too (for the owner tests below).
+	link = createInvite(t, e, alice, org, "member")
+	postForm(t, bob, e.srv.URL+link+"/accept", nil)
+	bobUser, _ := e.st.UserByEmail(ctx, "bob@example.com")
+	// Signing in explains instead of a 404...
+	resp, page := postForm(t, newClient(t), e.srv.URL+"/login", url.Values{"email": {"dan@example.com"}, "password": {"correct horse battery"}})
+	if resp.StatusCode != http.StatusForbidden || !strings.Contains(page, "not in any org") {
+		t.Fatalf("org-less login: %d", resp.StatusCode)
+	}
+	// ...and a new invite lets him back in with his password.
+	link = createInvite(t, e, alice, org, "member")
+	_ = bob
+	b2 := newClient(t)
+	resp, _ = postForm(t, b2, e.srv.URL+link+"/signin", url.Values{"email": {"dan@example.com"}, "password": {"wrong password!!"}})
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("wrong password on invite sign-in: %d", resp.StatusCode)
+	}
+	resp, _ = postForm(t, b2, e.srv.URL+link+"/signin", url.Values{"email": {"dan@example.com"}, "password": {"correct horse battery"}})
+	if resp.Request.URL.Path != "/" {
+		t.Fatalf("invite sign-in did not land in the org: %s", resp.Request.URL)
+	}
+	if orgs, _ := e.st.ListUserOrgs(ctx, danUser.ID); len(orgs) != 1 || orgs[0].Org.ID != org.ID {
+		t.Fatalf("dan's orgs after rejoining: %+v", orgs)
+	}
+
+	// A form rendered for another org (switched in another tab) is refused.
+	other := store.Org{ID: org.ID + 999}
+	if resp, _ := postForm(t, alice, e.srv.URL+"/settings/org", orgForm(other, url.Values{"name": {"x"}})); resp.StatusCode != http.StatusConflict {
+		t.Fatalf("stale org form: %d", resp.StatusCode)
+	}
+
+	// Store level: a demoted actor can no longer act as owner; removing a
+	// user of another org is not found.
+	aliceUser, _ := e.st.UserByEmail(ctx, "alice@example.com")
+	if err := e.st.SetMemberRole(ctx, org.ID, bobUser.ID, aliceUser.ID, store.RoleMember); err != store.ErrNotOwner {
+		t.Fatalf("member acted as owner: %v", err)
+	}
+	if err := e.st.RemoveMember(ctx, org.ID, aliceUser.ID, aliceUser.ID+999); err != store.ErrNotFound {
+		t.Fatalf("remove non-member: %v", err)
+	}
+
+	// Two owners demoting each other at once: one of them stays owner.
+	e.st.SetMemberRole(ctx, org.ID, aliceUser.ID, bobUser.ID, store.RoleOwner)
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	for i, pair := range [][2]int64{{aliceUser.ID, bobUser.ID}, {bobUser.ID, aliceUser.ID}} {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs[i] = e.st.SetMemberRole(ctx, org.ID, pair[0], pair[1], store.RoleMember)
+		}()
+	}
+	wg.Wait()
+	owners := 0
+	members, _ := e.st.ListMembers(ctx, org.ID)
+	for _, m := range members {
+		if m.Role == store.RoleOwner {
+			owners++
+		}
+	}
+	if owners != 1 {
+		t.Fatalf("concurrent demotions left %d owners (%v)", owners, errs)
+	}
+
+	// Two parallel sign-ups on one invite: one account, one membership.
+	raceToken := secret.NewToken(server.InviteTokenPrefix)
+	if _, err := e.st.CreateInvite(ctx, org.ID, 0, "", store.RoleMember, secret.HashToken(raceToken), time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	link = "/invite/" + raceToken
+	var wins atomic.Int32
+	for i := range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			email := "racer" + strconv.Itoa(i) + "@example.com"
+			resp, _ := postForm(t, newClient(t), e.srv.URL+link+"/signup", url.Values{"email": {email}, "password": {"racer password 1"}, "confirm": {"racer password 1"}})
+			if resp.Request.URL.Path == "/" {
+				wins.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	_, err0 := e.st.UserByEmail(ctx, "racer0@example.com")
+	_, err1 := e.st.UserByEmail(ctx, "racer1@example.com")
+	if wins.Load() != 1 || (err0 == nil) == (err1 == nil) {
+		t.Fatalf("parallel sign-ups: %d won, accounts %v %v", wins.Load(), err0, err1)
+	}
+
+	// An expired invite does not work.
+	if _, err := e.st.CreateInvite(ctx, org.ID, 0, "", store.RoleMember, []byte("expired-hash"), time.Now().Add(-time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.st.InviteByToken(ctx, []byte("expired-hash")); err != store.ErrInviteInvalid {
+		t.Fatalf("expired invite: %v", err)
+	}
+
+	// Credentials: a session or password change verified against an old
+	// password hash is refused.
+	if err := e.st.ChangePassword(ctx, aliceUser.ID, "not-the-hash", "new", nil); err != store.ErrStaleCredentials {
+		t.Fatalf("stale password change: %v", err)
+	}
+	if err := e.st.CreateSessionVerified(ctx, []byte("tok"), aliceUser.ID, org.ID, "not-the-hash", time.Now().Add(time.Hour)); err != store.ErrStaleCredentials {
+		t.Fatalf("stale sign-in: %v", err)
+	}
+
+	// Current-password guesses are limited per account.
+	var last int
+	for range 11 {
+		resp, _ := postForm(t, alice, e.srv.URL+"/settings/password", url.Values{"current": {"wrong guess 123"}, "new": {"x"}, "confirm": {"x"}})
+		last = resp.StatusCode
+	}
+	if last != http.StatusTooManyRequests {
+		t.Fatalf("password guesses not limited: %d", last)
 	}
 }

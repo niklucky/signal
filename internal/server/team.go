@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -27,6 +28,26 @@ func (s *Server) requireOwner(next http.HandlerFunc) http.HandlerFunc {
 		}
 		next(w, r)
 	})
+}
+
+// formOrgMatches checks that a Team/Settings form was rendered for the
+// session's current org: switching orgs in another tab must not retarget
+// an already open form. It reports the mismatch itself.
+func (s *Server) formOrgMatches(w http.ResponseWriter, r *http.Request) bool {
+	if r.PostFormValue("org") == strconv.FormatInt(sessionFrom(r.Context()).Org.ID, 10) {
+		return true
+	}
+	s.renderError(w, r, http.StatusConflict, "You switched to another org since this page was opened. Reload it and try again.")
+	return false
+}
+
+// ownerErr maps a lost owner role to 403 and other errors as usual.
+func (s *Server) ownerErr(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, store.ErrNotOwner) {
+		s.renderError(w, r, http.StatusForbidden, "Only owners of this org can do that.")
+		return
+	}
+	s.storeErr(w, r, err)
 }
 
 type teamData struct {
@@ -65,6 +86,9 @@ func (s *Server) handleCreateInvite(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
+	if !s.formOrgMatches(w, r) {
+		return
+	}
 	sess := sessionFrom(r.Context())
 	role := r.PostFormValue("role")
 	if role != store.RoleOwner {
@@ -76,6 +100,10 @@ func (s *Server) handleCreateInvite(w http.ResponseWriter, r *http.Request) {
 	}
 	token := secret.NewToken(InviteTokenPrefix)
 	if _, err := s.store.CreateInvite(r.Context(), sess.Org.ID, sess.User.ID, note, role, secret.HashToken(token), time.Now().Add(inviteTTL)); err != nil {
+		if errors.Is(err, store.ErrNotOwner) {
+			s.ownerErr(w, r, err)
+			return
+		}
 		s.setFlash(w, err.Error())
 		http.Redirect(w, r, "/team", http.StatusSeeOther)
 		return
@@ -89,8 +117,12 @@ func (s *Server) handleRevokeInvite(w http.ResponseWriter, r *http.Request) {
 		s.notFound(w, r)
 		return
 	}
-	if err := s.store.RevokeInvite(r.Context(), sessionFrom(r.Context()).Org.ID, id); err != nil {
-		s.storeErr(w, r, err)
+	if !s.formOrgMatches(w, r) {
+		return
+	}
+	sess := sessionFrom(r.Context())
+	if err := s.store.RevokeInvite(r.Context(), sess.Org.ID, sess.User.ID, id); err != nil {
+		s.ownerErr(w, r, err)
 		return
 	}
 	s.setFlash(w, "Invite revoked.")
@@ -108,12 +140,16 @@ func (s *Server) handleSetRole(w http.ResponseWriter, r *http.Request) {
 		s.notFound(w, r)
 		return
 	}
-	err := s.store.SetMemberRole(r.Context(), sessionFrom(r.Context()).Org.ID, uid, r.PostFormValue("role"))
+	if !s.formOrgMatches(w, r) {
+		return
+	}
+	sess := sessionFrom(r.Context())
+	err := s.store.SetMemberRole(r.Context(), sess.Org.ID, sess.User.ID, uid, r.PostFormValue("role"))
 	switch {
 	case errors.Is(err, store.ErrLastOwner):
 		s.setFlash(w, "Make someone else an owner first.")
 	case err != nil:
-		s.storeErr(w, r, err)
+		s.ownerErr(w, r, err)
 		return
 	default:
 		s.setFlash(w, "Role changed.")
@@ -128,20 +164,23 @@ func (s *Server) handleRemoveMember(w http.ResponseWriter, r *http.Request) {
 		s.notFound(w, r)
 		return
 	}
+	if !s.formOrgMatches(w, r) {
+		return
+	}
 	sess := sessionFrom(r.Context())
 	self := uid == sess.User.ID
 	if !self && !sess.Owner() {
 		s.renderError(w, r, http.StatusForbidden, "Only owners of this org can do that.")
 		return
 	}
-	err := s.store.RemoveMember(r.Context(), sess.Org.ID, uid)
+	err := s.store.RemoveMember(r.Context(), sess.Org.ID, sess.User.ID, uid)
 	switch {
 	case errors.Is(err, store.ErrLastOwner):
 		s.setFlash(w, "An org needs an owner: make someone else an owner first.")
 		http.Redirect(w, r, "/team", http.StatusSeeOther)
 		return
 	case err != nil:
-		s.storeErr(w, r, err)
+		s.ownerErr(w, r, err)
 		return
 	}
 	if self {
@@ -186,10 +225,18 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		s.serverError(w, r, err)
 		return
 	}
+	// The same attempt limit as signing in, per account: a borrowed
+	// session must not allow unlimited guesses.
+	limitKey := "password:" + strconv.FormatInt(u.ID, 10)
+	if !s.limiter.reserve(limitKey) {
+		s.renderSettings(w, r, http.StatusTooManyRequests, "Too many attempts. Try again in a few minutes.")
+		return
+	}
 	if !s.checkPassword(r, u.PasswordHash, r.PostFormValue("current")) {
 		s.renderSettings(w, r, http.StatusUnprocessableEntity, "Current password is wrong.")
 		return
 	}
+	s.limiter.reset(limitKey)
 	if r.PostFormValue("new") != r.PostFormValue("confirm") {
 		s.renderSettings(w, r, http.StatusUnprocessableEntity, "The new passwords do not match.")
 		return
@@ -200,7 +247,12 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c, _ := r.Cookie(s.sessionCookieName())
-	if err := s.store.ChangePassword(r.Context(), u.ID, hash, secret.HashToken(c.Value)); err != nil {
+	err = s.store.ChangePassword(r.Context(), u.ID, u.PasswordHash, hash, secret.HashToken(c.Value))
+	if errors.Is(err, store.ErrStaleCredentials) {
+		s.renderSettings(w, r, http.StatusConflict, "Your password was changed meanwhile. Try again.")
+		return
+	}
+	if err != nil {
 		s.serverError(w, r, err)
 		return
 	}
@@ -210,13 +262,17 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleRenameOrg(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 4<<10)
+	if !s.formOrgMatches(w, r) {
+		return
+	}
 	name := strings.TrimSpace(r.PostFormValue("name"))
 	if name == "" || len(name) > 100 {
 		s.renderSettings(w, r, http.StatusUnprocessableEntity, "Org name is required (max 100 characters).")
 		return
 	}
-	if err := s.store.RenameOrg(r.Context(), sessionFrom(r.Context()).Org.ID, name); err != nil {
-		s.serverError(w, r, err)
+	sess := sessionFrom(r.Context())
+	if err := s.store.RenameOrg(r.Context(), sess.Org.ID, sess.User.ID, name); err != nil {
+		s.ownerErr(w, r, err)
 		return
 	}
 	s.setFlash(w, "Org renamed.")
@@ -249,7 +305,9 @@ type inviteData struct {
 	// Session is set when someone is signed in (they can join directly).
 	Session *store.Session
 	Email   string
-	Error   string
+	Error   string // sign-up form
+	// SigninError belongs to the sign-in form.
+	SigninError string
 }
 
 // inviteToken reads and checks the token in /invite/{token}.
@@ -319,6 +377,66 @@ func (s *Server) handleAcceptInvite(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
+// handleInviteSignin signs an existing account in on the invite page and
+// joins the invite's org with it. It also serves accounts that belong to
+// no org any more (they cannot sign in elsewhere), and keeps the invite
+// token out of login URLs.
+func (s *Server) handleInviteSignin(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 4<<10)
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	token, ok := inviteToken(r)
+	inv, err := s.store.InviteByToken(r.Context(), secret.HashToken(token))
+	if !ok || err != nil {
+		s.renderError(w, r, http.StatusNotFound, store.ErrInviteInvalid.Error())
+		return
+	}
+	email := strings.TrimSpace(r.PostFormValue("email"))
+	d := inviteData{Invite: inv, Token: token, Email: email}
+	ip := s.clientIP(r)
+	fail := func(status int, msg string) {
+		d.SigninError = msg
+		s.renderInvite(w, r, status, d)
+	}
+	if !s.limiter.reserve(ip) {
+		fail(http.StatusTooManyRequests, "Too many failed attempts. Try again in a few minutes.")
+		return
+	}
+	u, err := s.store.UserByEmail(r.Context(), email)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		s.serverError(w, r, err)
+		return
+	}
+	hash := u.PasswordHash
+	if err != nil {
+		hash = string(dummyHash) // same work for unknown emails
+	}
+	if !s.checkPassword(r, hash, r.PostFormValue("password")) || u.ID == 0 {
+		fail(http.StatusUnauthorized, "Invalid email or password.")
+		return
+	}
+	sessionToken := secret.NewToken("")
+	expires := time.Now().Add(sessionTTL)
+	org, err := s.store.AcceptInviteVerified(r.Context(), secret.HashToken(token), u.ID, u.PasswordHash, secret.HashToken(sessionToken), expires)
+	switch {
+	case errors.Is(err, store.ErrInviteInvalid):
+		s.renderError(w, r, http.StatusNotFound, err.Error())
+		return
+	case errors.Is(err, store.ErrStaleCredentials):
+		fail(http.StatusUnauthorized, "Invalid email or password.")
+		return
+	case err != nil:
+		s.serverError(w, r, err)
+		return
+	}
+	s.limiter.reset(ip)
+	s.setSessionCookie(w, sessionToken, expires)
+	s.setFlash(w, "You joined "+org.Name+".")
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
 // handleInviteSignup creates an account from an invite and signs it in.
 func (s *Server) handleInviteSignup(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 4<<10)
@@ -380,11 +498,34 @@ func validEmail(e string) bool {
 	return len(e) <= 254 && at > 0 && at < len(e)-1 && !strings.ContainsAny(e, " \t\r\n<>")
 }
 
-// safeNext returns a local path to continue to after signing in.
+// safeNext returns a local path to continue to after signing in. The check
+// runs on the path as http.Redirect will send it (cleaned), and refuses
+// backslashes and control characters, which browsers may read as another
+// host ("/\\evil.com" is "//evil.com" to them).
 func safeNext(raw string) string {
-	u, err := url.Parse(raw)
-	if err != nil || raw == "" || !strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "//") || strings.HasPrefix(raw, "/\\") || u.Host != "" || u.Scheme != "" {
+	if raw == "" || !strings.HasPrefix(raw, "/") || strings.ContainsAny(raw, "\\") {
 		return "/"
 	}
-	return raw
+	for _, c := range raw {
+		if c < 0x20 || c == 0x7f {
+			return "/"
+		}
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "" || u.Host != "" || u.User != nil || strings.ContainsAny(u.Path, "\\") {
+		return "/" // %5C decodes to a backslash too
+	}
+	for _, c := range u.Path {
+		if c < 0x20 || c == 0x7f {
+			return "/"
+		}
+	}
+	clean := path.Clean(u.Path)
+	if !strings.HasPrefix(clean, "/") || strings.HasPrefix(clean, "//") {
+		return "/"
+	}
+	if strings.HasSuffix(u.Path, "/") && clean != "/" {
+		clean += "/"
+	}
+	return (&url.URL{Path: clean, RawQuery: u.RawQuery}).String()
 }

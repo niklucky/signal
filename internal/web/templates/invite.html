@@ -8,7 +8,7 @@
   <form method="post" action="/invite/{{$d.Token}}/accept">
     <button type="submit">Join as {{$d.Session.User.Email}}</button>
   </form>
-  <p class="muted small">Not you? <a href="/login?next=/invite/{{$d.Token}}">Sign in with another account</a>.</p>
+  <p class="muted small">Not you? Sign in with another account below.</p>
   {{else}}
   <h4>Create an account</h4>
   <form method="post" action="/invite/{{$d.Token}}/signup">
@@ -17,7 +17,13 @@
     <label>Repeat password <input type="password" name="confirm" autocomplete="new-password" minlength="10" maxlength="72" required></label>
     <button type="submit">Create account and join</button>
   </form>
-  <p class="muted small">Already have an account? <a href="/login?next=/invite/{{$d.Token}}">Sign in</a>, then you can join with it.</p>
   {{end}}
+  <h4>{{if $d.Session}}Join with another account{{else}}Or join with your account{{end}}</h4>
+  {{with $d.SigninError}}<p class="error" role="alert">{{.}}</p>{{end}}
+  <form method="post" action="/invite/{{$d.Token}}/signin">
+    <label>Email <input type="email" name="email" autocomplete="username" required></label>
+    <label>Password <input type="password" name="password" autocomplete="current-password" required></label>
+    <button type="submit" class="outline">Sign in and join</button>
+  </form>
 </article>
 {{end}}

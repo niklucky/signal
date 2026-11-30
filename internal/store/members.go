@@ -19,6 +19,13 @@ const (
 // ErrLastOwner is returned when a change would leave an org without owners.
 var ErrLastOwner = errors.New("an org needs at least one owner")
 
+// ErrNotOwner is returned when the acting user is (no longer) an owner.
+var ErrNotOwner = errors.New("only owners of this org can do that")
+
+// ErrStaleCredentials is returned when a password changed after it was
+// verified (a concurrent change won).
+var ErrStaleCredentials = errors.New("the password changed meanwhile")
+
 // ErrInviteInvalid is returned for unknown, used, revoked or expired invites.
 var ErrInviteInvalid = errors.New("this invite link is invalid or has expired")
 
@@ -65,20 +72,36 @@ func lockOwners(ctx context.Context, tx pgx.Tx, orgID int64) (int, error) {
 	return n, rows.Err()
 }
 
+// requireActingOwner checks, inside a write transaction, that the acting
+// user is still an owner of the org, and locks that membership until the
+// transaction ends (a concurrent demotion or removal waits for it).
+func requireActingOwner(ctx context.Context, tx pgx.Tx, orgID, actorID int64) error {
+	var role string
+	err := tx.QueryRow(ctx, `SELECT role FROM memberships WHERE org_id = $1 AND user_id = $2 FOR SHARE`, orgID, actorID).Scan(&role)
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && role != RoleOwner) {
+		return ErrNotOwner
+	}
+	return err
+}
+
 func memberRole(ctx context.Context, tx pgx.Tx, orgID, userID int64) (string, error) {
 	var role string
 	err := tx.QueryRow(ctx, `SELECT role FROM memberships WHERE org_id = $1 AND user_id = $2 FOR UPDATE`, orgID, userID).Scan(&role)
 	return role, notFound(err)
 }
 
-// SetMemberRole changes a member's role; the last owner cannot be demoted.
-func (s *Store) SetMemberRole(ctx context.Context, orgID, userID int64, role string) error {
+// SetMemberRole changes a member's role on behalf of actorID (who must be
+// an owner when it happens); the last owner cannot be demoted.
+func (s *Store) SetMemberRole(ctx context.Context, orgID, actorID, userID int64, role string) error {
 	if role != RoleOwner && role != RoleMember {
 		return errors.New("unknown role")
 	}
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		owners, err := lockOwners(ctx, tx, orgID)
 		if err != nil {
+			return err
+		}
+		if err := requireActingOwner(ctx, tx, orgID, actorID); err != nil {
 			return err
 		}
 		cur, err := memberRole(ctx, tx, orgID, userID)
@@ -93,13 +116,19 @@ func (s *Store) SetMemberRole(ctx context.Context, orgID, userID int64, role str
 	})
 }
 
-// RemoveMember removes a user from an org and ends their sessions in it;
-// the last owner cannot be removed.
-func (s *Store) RemoveMember(ctx context.Context, orgID, userID int64) error {
+// RemoveMember removes a user from an org on behalf of actorID (an owner,
+// or the user themself leaving) and ends their sessions in it; the last
+// owner cannot be removed.
+func (s *Store) RemoveMember(ctx context.Context, orgID, actorID, userID int64) error {
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		owners, err := lockOwners(ctx, tx, orgID)
 		if err != nil {
 			return err
+		}
+		if actorID != userID {
+			if err := requireActingOwner(ctx, tx, orgID, actorID); err != nil {
+				return err
+			}
 		}
 		cur, err := memberRole(ctx, tx, orgID, userID)
 		if err != nil {
@@ -153,19 +182,59 @@ func (s *Store) SwitchSessionOrg(ctx context.Context, tokenHash []byte, userID, 
 	return err
 }
 
-// RenameOrg renames an org.
-func (s *Store) RenameOrg(ctx context.Context, orgID int64, name string) error {
-	_, err := s.pool.Exec(ctx, `UPDATE orgs SET name = $2 WHERE id = $1`, orgID, name)
-	return err
+// RenameOrg renames an org on behalf of actorID (an owner).
+func (s *Store) RenameOrg(ctx context.Context, orgID, actorID int64, name string) error {
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if err := requireActingOwner(ctx, tx, orgID, actorID); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `UPDATE orgs SET name = $2 WHERE id = $1`, orgID, name)
+		return err
+	})
 }
 
-// ChangePassword replaces a user's password and ends their other sessions.
-func (s *Store) ChangePassword(ctx context.Context, userID int64, passwordHash string, keepTokenHash []byte) error {
+// lockCredentials locks a user's row and checks that its password hash is
+// still the one that was verified.
+func lockCredentials(ctx context.Context, tx pgx.Tx, userID int64, verifiedHash string, exclusive bool) error {
+	mode := "FOR SHARE"
+	if exclusive {
+		mode = "FOR UPDATE"
+	}
+	var current string
+	if err := tx.QueryRow(ctx, `SELECT password_hash FROM users WHERE id = $1 `+mode, userID).Scan(&current); err != nil {
+		return notFound(err)
+	}
+	if current != verifiedHash {
+		return ErrStaleCredentials
+	}
+	return nil
+}
+
+// ChangePassword replaces a user's password, if it is still verifiedHash,
+// and ends their other sessions. Session creation locks the same row, so a
+// sign-in verified against the old password cannot slip in afterwards.
+func (s *Store) ChangePassword(ctx context.Context, userID int64, verifiedHash, passwordHash string, keepTokenHash []byte) error {
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if err := lockCredentials(ctx, tx, userID, verifiedHash, true); err != nil {
+			return err
+		}
 		if _, err := tx.Exec(ctx, `UPDATE users SET password_hash = $2 WHERE id = $1`, userID, passwordHash); err != nil {
 			return err
 		}
 		_, err := tx.Exec(ctx, `DELETE FROM sessions WHERE user_id = $1 AND token_hash <> $2`, userID, keepTokenHash)
+		return err
+	})
+}
+
+// CreateSessionVerified stores a session for a user whose password was
+// verified against verifiedHash, refusing if it changed since.
+func (s *Store) CreateSessionVerified(ctx context.Context, tokenHash []byte, userID, orgID int64, verifiedHash string, expires time.Time) error {
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if err := lockCredentials(ctx, tx, userID, verifiedHash, false); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `INSERT INTO sessions (token_hash, user_id, org_id, expires_at) VALUES ($1, $2, $3, $4)`,
+			tokenHash, userID, orgID, expires)
 		return err
 	})
 }
@@ -184,16 +253,24 @@ type Invite struct {
 // MaxPendingInvites bounds open invites per org.
 const MaxPendingInvites = 50
 
-// CreateInvite stores an invite by token hash (createdBy 0: the CLI).
+// CreateInvite stores an invite by token hash on behalf of createdBy (an
+// owner; 0: the operator's CLI).
 func (s *Store) CreateInvite(ctx context.Context, orgID, createdBy int64, note, role string, tokenHash []byte, expires time.Time) (Invite, error) {
 	var inv Invite
-	err := s.pool.QueryRow(ctx, `
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if createdBy != 0 {
+			if err := requireActingOwner(ctx, tx, orgID, createdBy); err != nil {
+				return err
+			}
+		}
+		return tx.QueryRow(ctx, `
 		INSERT INTO invites (org_id, token_hash, note, role, created_by, expires_at)
 		SELECT $1, $2, $3, $4, nullif($5, 0), $6
 		WHERE (SELECT count(*) FROM invites WHERE org_id = $1 AND accepted_at IS NULL AND expires_at > now()) < $7
 		RETURNING id, org_id, note, role, expires_at, created_at`,
-		orgID, tokenHash, note, role, createdBy, expires, MaxPendingInvites).
-		Scan(&inv.ID, &inv.OrgID, &inv.Note, &inv.Role, &inv.ExpiresAt, &inv.CreatedAt)
+			orgID, tokenHash, note, role, createdBy, expires, MaxPendingInvites).
+			Scan(&inv.ID, &inv.OrgID, &inv.Note, &inv.Role, &inv.ExpiresAt, &inv.CreatedAt)
+	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return inv, errors.New("too many open invites; revoke some first")
 	}
@@ -220,13 +297,18 @@ func (s *Store) ListInvites(ctx context.Context, orgID int64) ([]Invite, error) 
 	return out, rows.Err()
 }
 
-// RevokeInvite deletes an open invite of orgID.
-func (s *Store) RevokeInvite(ctx context.Context, orgID, id int64) error {
-	tag, err := s.pool.Exec(ctx, `DELETE FROM invites WHERE id = $1 AND org_id = $2 AND accepted_at IS NULL`, id, orgID)
-	if err == nil && tag.RowsAffected() == 0 {
-		return ErrNotFound
-	}
-	return err
+// RevokeInvite deletes an open invite of orgID on behalf of actorID.
+func (s *Store) RevokeInvite(ctx context.Context, orgID, actorID, id int64) error {
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if err := requireActingOwner(ctx, tx, orgID, actorID); err != nil {
+			return err
+		}
+		tag, err := tx.Exec(ctx, `DELETE FROM invites WHERE id = $1 AND org_id = $2 AND accepted_at IS NULL`, id, orgID)
+		if err == nil && tag.RowsAffected() == 0 {
+			return ErrNotFound
+		}
+		return err
+	})
 }
 
 // InviteByToken returns an open invite for its link token.
@@ -268,6 +350,27 @@ func useInvite(ctx context.Context, tx pgx.Tx, tokenHash []byte, userID int64) (
 		return Org{}, err
 	}
 	return Org{ID: inv.OrgID, Name: inv.OrgName}, nil
+}
+
+// AcceptInviteVerified adds a user, whose password was just verified
+// against verifiedHash, to the invite's org and starts a session there, in
+// one transaction (for accounts signing in on the invite page, including
+// ones that belong to no org any more).
+func (s *Store) AcceptInviteVerified(ctx context.Context, inviteHash []byte, userID int64, verifiedHash string, sessionHash []byte, expires time.Time) (Org, error) {
+	var org Org
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if err := lockCredentials(ctx, tx, userID, verifiedHash, false); err != nil {
+			return err
+		}
+		var err error
+		if org, err = useInvite(ctx, tx, inviteHash, userID); err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `INSERT INTO sessions (token_hash, user_id, org_id, expires_at) VALUES ($1, $2, $3, $4)`,
+			sessionHash, userID, org.ID, expires)
+		return err
+	})
+	return org, err
 }
 
 // AcceptInvite adds an existing user to the invite's org.

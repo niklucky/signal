@@ -72,3 +72,5 @@ CREATE TABLE notifications (
 CREATE INDEX notifications_due ON notifications (next_attempt_at) WHERE status = 'pending';
 CREATE INDEX notifications_incident ON notifications (incident_key, channel_id);
 CREATE INDEX notifications_order ON notifications (check_key, channel_id, id) WHERE status = 'pending';
+CREATE INDEX notifications_org_due ON notifications (org_id, next_attempt_at, id) WHERE status = 'pending';
+CREATE INDEX notifications_in_flight ON notifications (channel_id, org_id) WHERE status = 'pending' AND claimed_until IS NOT NULL;

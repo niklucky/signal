@@ -281,14 +281,26 @@ func (s *Store) ExpectedLocations(ctx context.Context, checkID int64) (int, erro
 // after since, grouped by agent and newest first, with when the newest of
 // them arrived. Times are the server's (received_at), so agent clock skew
 // does not move the window.
+//
+// After an incident closed, a run also has to have started after the close:
+// a run that started before it but arrived late (buffered by its agent)
+// must not undo it. Start times are the agent's, so they are compared via
+// the agent's clock offset, estimated from its promptest recent result.
 func (s *Store) RecentRuns(ctx context.Context, checkID int64, since time.Time, window time.Duration, perAgent int) ([]alert.Run, time.Time, error) {
 	rows, err := s.pool.Query(ctx, `
+		WITH last_close AS (
+			SELECT max(resolved_at) AS at FROM incidents WHERE check_id = $1
+		)
 		SELECT agent_id, location, ok, error, received_at FROM (
 			SELECT r.agent_id, `+locationSQL+` AS location, r.ok, r.error, r.started_at, r.received_at,
 			       row_number() OVER (PARTITION BY r.agent_id ORDER BY r.started_at DESC) AS n
 			FROM results r JOIN checks c ON c.id = r.check_id JOIN agents a ON a.id = r.agent_id AND `+eligibleSQL+`
+			CROSS JOIN last_close lc
 			WHERE r.check_id = $1 AND r.received_at > greatest($2, now() - $3::interval)
 			  AND (r.check_revision = c.revision OR r.check_revision = 0)
+			  AND (lc.at IS NULL OR r.started_at + coalesce((
+			        SELECT min(r2.received_at - r2.started_at) FROM results r2
+			        WHERE r2.agent_id = r.agent_id AND r2.received_at > now() - interval '1 hour'), interval '0') > lc.at)
 		) x WHERE n <= $4
 		ORDER BY agent_id, started_at DESC`, checkID, since, window.String(), perAgent)
 	if err != nil {
@@ -321,14 +333,21 @@ type Verdict struct {
 }
 
 // stillCurrent reports whether v still describes the check (callers hold
-// its incident lock): same configuration, and no result arrived since
-// LastReceived whose outcome (ok) would argue against the transition.
+// its incident lock): same configuration, and no counted result (current
+// version, eligible agent) arrived since LastReceived with outcome ok,
+// which would argue against the transition. It locks the check and rule
+// rows, so edits and result ingestion wait until the transition commits
+// (the transition then writes against exactly what was validated).
 func stillCurrent(ctx context.Context, tx pgx.Tx, checkID int64, v Verdict, newerOK bool) (bool, error) {
 	var current bool
 	err := tx.QueryRow(ctx, `
 		SELECT c.enabled AND c.updated_at = $2 AND ar.updated_at = $3
-		       AND NOT EXISTS (SELECT 1 FROM results r WHERE r.check_id = c.id AND r.received_at > $4 AND r.ok = $5)
-		FROM checks c JOIN alert_rules ar ON ar.check_id = c.id WHERE c.id = $1`,
+		       AND NOT EXISTS (
+		           SELECT 1 FROM results r JOIN agents a ON a.id = r.agent_id AND `+eligibleSQL+`
+		           WHERE r.check_id = c.id AND r.received_at > $4 AND r.ok = $5
+		             AND (r.check_revision = c.revision OR r.check_revision = 0))
+		FROM checks c JOIN alert_rules ar ON ar.check_id = c.id WHERE c.id = $1
+		FOR UPDATE OF c, ar`,
 		checkID, v.CheckUpdated, v.RuleUpdated, v.LastReceived, newerOK).Scan(&current)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
@@ -536,37 +555,52 @@ const MaxInFlightPerOrg = 4
 // yet due), so a channel cannot hear RECOVERED before DOWN, nor an old
 // incident's RECOVERED after a new incident's DOWN.
 func (s *Store) ClaimNotification(ctx context.Context) (*Notification, error) {
-	row := s.pool.QueryRow(ctx, `
+	var n *Notification
+	// Claims are serialized: the caps count other claims, which are only
+	// visible once committed.
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('signal.notification-claim'))`); err != nil {
+			return err
+		}
+		var err error
+		n, err = claimNotification(ctx, tx)
+		return err
+	})
+	return n, err
+}
+
+func claimNotification(ctx context.Context, tx pgx.Tx) (*Notification, error) {
+	// Each org's next few eligible notifications (by index), so a claim
+	// costs per org rather than per queued row.
+	row := tx.QueryRow(ctx, `
 		WITH in_flight AS (
 			SELECT org_id, count(*) AS sending FROM notifications
 			WHERE status = 'pending' AND claimed_until > now()
 			GROUP BY org_id
+		), orgs AS (
+			SELECT DISTINCT org_id FROM notifications WHERE status = 'pending' AND next_attempt_at <= now()
 		), candidates AS (
-			SELECT id, row_number() OVER (ORDER BY sending, turn, next_attempt_at, id) AS pos FROM (
-				SELECT n.id, n.next_attempt_at, coalesce(f.sending, 0) AS sending,
-				       row_number() OVER (PARTITION BY n.org_id ORDER BY n.next_attempt_at, n.id) AS turn
-				FROM notifications n LEFT JOIN in_flight f ON f.org_id = n.org_id
-				WHERE n.status = 'pending' AND n.next_attempt_at <= now()
+			SELECT c.id, c.next_attempt_at, coalesce(f.sending, 0) AS sending
+			FROM orgs o LEFT JOIN in_flight f ON f.org_id = o.org_id
+			CROSS JOIN LATERAL (
+				SELECT n.id, n.next_attempt_at FROM notifications n
+				WHERE n.org_id = o.org_id AND n.status = 'pending' AND n.next_attempt_at <= now()
 				  AND (n.claimed_until IS NULL OR n.claimed_until <= now())
-				  AND coalesce(f.sending, 0) < $2
-				  AND NOT EXISTS (SELECT 1 FROM notifications o
-				        WHERE o.status = 'pending' AND o.check_key = n.check_key AND o.channel_id = n.channel_id AND o.id < n.id)
-				  AND NOT EXISTS (SELECT 1 FROM notifications o
-				        WHERE o.status = 'pending' AND o.channel_id = n.channel_id AND o.claimed_until > now())
-			) x ORDER BY sending, turn, next_attempt_at, id
-			LIMIT 8
-		), due AS (
-			SELECT n.id FROM notifications n JOIN candidates c USING (id)
-			WHERE n.status = 'pending' AND n.next_attempt_at <= now()
-			  AND (n.claimed_until IS NULL OR n.claimed_until <= now())
-			ORDER BY c.pos
-			LIMIT 1
-			FOR UPDATE OF n SKIP LOCKED
+				  AND NOT EXISTS (SELECT 1 FROM notifications p
+				        WHERE p.status = 'pending' AND p.check_key = n.check_key AND p.channel_id = n.channel_id AND p.id < n.id)
+				  AND NOT EXISTS (SELECT 1 FROM notifications p
+				        WHERE p.status = 'pending' AND p.channel_id = n.channel_id AND p.claimed_until > now())
+				ORDER BY n.next_attempt_at, n.id
+				LIMIT 1
+			) c
+			WHERE coalesce(f.sending, 0) < $2
+		), pick AS (
+			SELECT id FROM candidates ORDER BY sending, next_attempt_at, id LIMIT 1
 		)
 		UPDATE notifications n SET attempts = n.attempts + 1,
 		       claimed_until = now() + $1::interval, next_attempt_at = now() + $1::interval
-		FROM due, notification_channels ch
-		WHERE n.id = due.id AND ch.id = n.channel_id
+		FROM pick, notification_channels ch
+		WHERE n.id = pick.id AND ch.id = n.channel_id
 		RETURNING n.id, n.attempts, n.payload, n.destination, ch.id, ch.org_id, ch.name, ch.kind, ch.created_at`,
 		NotificationLease.String(), MaxInFlightPerOrg)
 	var n Notification

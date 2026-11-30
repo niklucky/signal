@@ -15,7 +15,7 @@ import (
 // Alerting schedule (variables so tests can shorten them).
 var (
 	evaluateEvery = 15 * time.Second
-	deliverEvery  = 5 * time.Second
+	deliverEvery  = time.Second // how soon an idle delivery worker looks again
 	// retryDelays are the waits after each failed delivery attempt; after
 	// the last one the notification is given up on.
 	retryDelays = []time.Duration{30 * time.Second, 2 * time.Minute, 10 * time.Minute, 30 * time.Minute, time.Hour, 3 * time.Hour}
@@ -30,7 +30,9 @@ const deliverWorkers = 8
 // cancelled. Evaluation and delivery run independently, so slow or hanging
 // destinations cannot hold up incident decisions.
 func (s *Server) RunAlerts(ctx context.Context) {
-	go s.every(ctx, deliverEvery, func() { s.DeliverNotifications(ctx) })
+	for range deliverWorkers {
+		go s.deliveryWorker(ctx)
+	}
 	s.every(ctx, evaluateEvery, func() { s.EvaluateAlerts(ctx, time.Now()) })
 }
 
@@ -105,26 +107,48 @@ func (s *Server) closeIncident(ctx context.Context, t store.AlertTarget, reason 
 
 // DeliverNotifications sends due notifications with a pool of workers and
 // returns when none is left to claim. Failures are retried with backoff.
+// (Tests drive it directly; RunAlerts keeps workers running instead.)
 func (s *Server) DeliverNotifications(ctx context.Context) {
 	var wg sync.WaitGroup
 	for range deliverWorkers {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for ctx.Err() == nil {
-				n, err := s.store.ClaimNotification(ctx)
-				if err != nil {
-					slog.Error("claiming notifications failed", "err", err)
-					return
-				}
-				if n == nil {
-					return
-				}
-				s.deliver(ctx, *n)
+			for ctx.Err() == nil && s.deliverOne(ctx) {
 			}
 		}()
 	}
 	wg.Wait()
+}
+
+// deliverOne claims and sends one notification, reporting whether there
+// was one.
+func (s *Server) deliverOne(ctx context.Context) bool {
+	n, err := s.store.ClaimNotification(ctx)
+	if err != nil {
+		slog.Error("claiming notifications failed", "err", err)
+		return false
+	}
+	if n == nil {
+		return false
+	}
+	s.deliver(ctx, *n)
+	return true
+}
+
+// deliveryWorker runs until ctx ends: it sends while there is work and
+// looks again shortly when there is none, so a slow send occupies only its
+// own worker and never holds up the others.
+func (s *Server) deliveryWorker(ctx context.Context) {
+	for ctx.Err() == nil {
+		if s.deliverOne(ctx) {
+			continue
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(deliverEvery):
+		}
+	}
 }
 
 func (s *Server) deliver(ctx context.Context, n store.Notification) {

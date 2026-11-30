@@ -641,3 +641,100 @@ func TestAlertEvidenceAndDestinations(t *testing.T) {
 		t.Fatalf("two failing agents: %+v", incs)
 	}
 }
+
+func TestAlertRound3Fences(t *testing.T) {
+	ctx := context.Background()
+
+	// Concurrent claimers respect the per-channel cap: two notifications
+	// for different checks on one channel are never in flight together.
+	e := setup(t)
+	_, org := e.user(t, "a@example.com")
+	ch, err := e.st.CreateChannel(ctx, store.Channel{OrgID: org.ID, Name: "c", Kind: store.ChannelWebhook,
+		Webhook: alert.WebhookConfig{URL: "https://hooks.example.com/x"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 2 {
+		c, err := e.st.CreateCheckWithRule(ctx, store.Check{OrgID: org.ID, Name: "x" + strconv.Itoa(i), Type: check.TypeHTTP, Enabled: true,
+			IntervalSeconds: 60, TimeoutMS: 5000, Config: check.HTTPConfig{Method: "GET", URL: "https://x.example.com"}},
+			store.AlertRule{ChannelIDs: []int64{ch.ID}, Failures: 1, Locations: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		targets, _ := e.st.AlertTargets(ctx)
+		for _, tg := range targets {
+			if tg.CheckID == c.ID {
+				v := store.Verdict{CheckUpdated: tg.CheckUpdated, RuleUpdated: tg.RuleUpdated, EvidenceSince: tg.EvidenceSince, LastReceived: time.Now()}
+				if _, err := e.st.OpenIncident(ctx, c.ID, "down", []string{"eu"}, v); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+	var mu sync.Mutex
+	claimed := 0
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if n, err := e.st.ClaimNotification(ctx); err == nil && n != nil {
+				mu.Lock()
+				claimed++
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	if claimed != 1 {
+		t.Fatalf("%d sends in flight on one channel", claimed)
+	}
+
+	// A run that started before a close but arrived after it does not
+	// reopen the incident; runs that started after the close do.
+	f := newAlertFixture(t)
+	tok := secret.NewToken(server.AgentTokenPrefix)
+	a, _ := f.e.st.CreateAgent(ctx, &f.org.ID, "eu-1", "eu", secret.HashToken(tok))
+	f.e.st.TouchAgent(ctx, a.ID, "test", "h", nil)
+	c, _ := f.e.st.GetCheck(ctx, f.org.ID, f.checkID)
+	post := func(run string, started time.Time, ok bool) {
+		res := check.Result{RunID: run, CheckID: f.checkID, CheckRevision: c.Revision, StartedAt: started.UTC(), OK: ok}
+		if !ok {
+			res.Error = "down"
+		}
+		b, _ := json.Marshal(server.ResultsRequest{Results: []check.Result{res}})
+		agentReq(t, "POST", f.e.srv.URL+"/api/agent/v1/results", tok, bytes.NewReader(b), nil).Body.Close()
+	}
+	post("prompt", time.Now(), true) // establishes the agent's clock offset
+	inc := f.open(t)
+	if err := f.e.st.CloseIncident(ctx, f.org.ID, inc.ID); err != nil {
+		t.Fatal(err)
+	}
+	post("buffered", time.Now().Add(-30*time.Second), false)
+	f.e.server.EvaluateAlerts(ctx, time.Now())
+	if incs, _ := f.e.st.ListIncidents(ctx, f.org.ID, f.checkID, 5); len(incs) != 1 {
+		t.Fatalf("a buffered pre-close failure reopened the incident: %+v", incs)
+	}
+	post("fresh", time.Now().Add(time.Second), false)
+	f.e.server.EvaluateAlerts(ctx, time.Now())
+	if incs, _ := f.e.st.ListIncidents(ctx, f.org.ID, f.checkID, 5); len(incs) != 2 {
+		t.Fatalf("a fresh failure after the close did not open an incident: %+v", incs)
+	}
+
+	// A passing result of an older check version does not veto a verdict.
+	g := newAlertFixture(t)
+	gtok := secret.NewToken(server.AgentTokenPrefix)
+	ga, _ := g.e.st.CreateAgent(ctx, &g.org.ID, "eu-1", "eu", secret.HashToken(gtok))
+	g.e.st.TouchAgent(ctx, ga.ID, "test", "h", nil)
+	before, _ := g.e.st.GetCheck(ctx, g.org.ID, g.checkID)
+	g.e.st.SetCheckEnabled(ctx, g.org.ID, g.checkID, true)
+	cur, _ := g.e.st.GetCheck(ctx, g.org.ID, g.checkID)
+	v := g.verdict(t)
+	res := check.Result{RunID: "old-pass", CheckID: g.checkID, CheckRevision: before.Revision, StartedAt: time.Now().UTC(), OK: true}
+	b, _ := json.Marshal(server.ResultsRequest{Results: []check.Result{res}})
+	agentReq(t, "POST", g.e.srv.URL+"/api/agent/v1/results", gtok, bytes.NewReader(b), nil).Body.Close()
+	v.LastReceived = time.Now().Add(-time.Minute)
+	if inc, err := g.e.st.OpenIncident(ctx, g.checkID, "down", []string{"eu"}, v); err != nil || inc == nil {
+		t.Fatalf("an old-version pass vetoed the verdict (current revision %d): %v %v", cur.Revision, inc, err)
+	}
+}

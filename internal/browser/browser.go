@@ -204,16 +204,35 @@ type collector struct {
 	// headerErr is set when the browser refused the check's headers.
 	headerErr error
 	// origins are the origins of the frames' current documents (this
-	// session's frames), for deciding which requests get the headers.
-	origins map[cdp.FrameID]string
+	// session's frames), for deciding which requests get the headers;
+	// mainCommitted is set once the run's navigation committed.
+	origins       map[cdp.FrameID]string
+	mainCommitted bool
 }
 
-// frameOrigin returns the origin of a frame's current document.
-func (c *collector) frameOrigin(id cdp.FrameID) (string, bool) {
+// mayAddHeaders decides whether a paused request gets the check's headers.
+// It runs in event order (in the listener), so the frame's document is the
+// one that made the request: a later commit cannot change the decision.
+//
+// The request must go to the check's origin (own, as Chromium serializes
+// it) and be made by it:
+//   - the run's own navigation, until the main frame first commits (this
+//     covers its redirects);
+//   - otherwise only from a frame whose current document is of the own
+//     origin, navigations included. A page of another origin (e.g. after
+//     the check's page navigated away) can neither fetch the own origin nor
+//     submit a form to it with the secret headers attached.
+func (c *collector) mayAddHeaders(e *fetch.EventRequestPaused, own string) bool {
+	if own == "" || e.Request == nil || requestOrigin(e.Request.URL) != own {
+		return false
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	o, ok := c.origins[id]
-	return o, ok
+	if e.ResourceType == network.ResourceTypeDocument && e.FrameID == c.mainFrame && !c.mainCommitted {
+		return true
+	}
+	o, ok := c.origins[e.FrameID]
+	return ok && o == own
 }
 
 func (c *collector) headersRejected(err error) {
@@ -423,20 +442,26 @@ func (c *collector) handle(ev any) {
 		if e.Frame != nil {
 			// Requests of the frame's previous documents may never report
 			// an end once it navigated: they are gone, not in flight.
+			// Their details stay until a terminal event, which may still
+			// come (a late failure is then reported and deduplicated).
 			for id, r := range c.reqs {
 				if r.frame == e.Frame.ID && r.loader != e.Frame.LoaderID && !r.doc {
-					c.done(id)
+					delete(c.inflight, id)
 				}
 			}
 			if c.origins == nil {
 				c.origins = map[cdp.FrameID]string{}
 			}
-			// The security origin is opaque ("null") for sandboxed frames,
-			// which then never count as the check's origin.
-			if o, ok := browserOrigin(e.Frame.SecurityOrigin); ok && len(c.origins) < maxTracked {
+			// Chromium's own serialization of the document's origin; it is
+			// "null" (opaque) for sandboxed and data: frames, which then
+			// never count as the check's origin.
+			if o := e.Frame.SecurityOrigin; o != "" && o != "null" && len(c.origins) < maxTracked {
 				c.origins[e.Frame.ID] = o
 			} else {
-				delete(c.origins, e.Frame.ID) // about:blank, data: and the like: no origin of ours
+				delete(c.origins, e.Frame.ID)
+			}
+			if e.Frame.ID == c.mainFrame {
+				c.mainCommitted = true
 			}
 		}
 	case *page.EventFrameStoppedLoading:
@@ -664,11 +689,20 @@ func (r *Runner) Run(ctx context.Context, s *check.Spec) (res check.Result) {
 		res.Error = "browser failed to start: " + err.Error()
 		return res
 	}
+	// The check's origin as Chromium serializes it, for the headers.
+	var ownOrigin string
+	if len(cfg.Headers) > 0 {
+		if ownOrigin, err = canonicalOrigin(tab, cfg.URL); err != nil {
+			res.Error = "browser setup: " + err.Error()
+			return res
+		}
+	}
 	handle := func(ev any) {
 		// Only the tab session enables Fetch (for the check's headers), so
 		// paused requests always belong to it.
 		if e, ok := ev.(*fetch.EventRequestPaused); ok {
-			go continueRequest(tab, e, cfg, col.frameOrigin, col.headersRejected)
+			add := col.mayAddHeaders(e, ownOrigin)
+			go continueRequest(tab, e, add, cfg.Headers, col.headersRejected)
 			return
 		}
 		col.handle(ev)

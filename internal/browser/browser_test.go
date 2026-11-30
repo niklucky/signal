@@ -598,29 +598,21 @@ func TestRunFailsFastWhenHeadersAreRefused(t *testing.T) {
 	}
 }
 
-func TestSameOriginKeepsTrailingDot(t *testing.T) {
-	cases := []struct {
-		a, b string
-		want bool
-	}{
-		{"https://Example.com/x", "https://example.com:443/y", true},
-		{"https://example.com./", "https://example.com/", false},
-		{"http://example.com/", "https://example.com/", false},
-		{"https://example.com:8443/", "https://example.com/", false},
-		// Unicode case folding must not merge distinct hosts.
-		{"https://\u0130.example/", "https://i.example/", false},
-		{"https://bücher.example/", "https://xn--bcher-kva.example/", true},
-	}
-	for _, c := range cases {
-		if got := sameOrigin(c.a, c.b); got != c.want {
-			t.Errorf("sameOrigin(%q, %q) = %v", c.a, c.b, got)
+func TestRequestOrigin(t *testing.T) {
+	for raw, want := range map[string]string{
+		"https://example.com/x?y":   "https://example.com",
+		"https://example.com:8443/": "https://example.com:8443",
+		"http://[::1]:8080/":        "http://[::1]:8080",
+		"https://example.com./":     "https://example.com.",
+		"data:text/html,x":          "",
+		"blob:https://example.com/": "",
+	} {
+		if got := requestOrigin(raw); got != want {
+			t.Errorf("requestOrigin(%q) = %q, want %q", raw, got, want)
 		}
 	}
 }
 
-// TestRunKeepsHeadersFromOtherOriginsPages: once the page navigates to
-// another origin, that page must not be able to fetch the check's origin
-// with the secret headers attached.
 func TestRunKeepsHeadersFromOtherOriginsPages(t *testing.T) {
 	r := testRunner(t, true)
 	var ownFetch, foreignFetch atomic.Value
@@ -661,5 +653,49 @@ func TestRunKeepsHeadersFromOtherOriginsPages(t *testing.T) {
 	}
 	if v := foreignFetch.Load().(string); v != "" {
 		t.Fatalf("a page of another origin fetched with the secret header: %q", v)
+	}
+}
+
+// TestRunKeepsHeadersFromForeignNavigations: a foreign page must not be able
+// to submit a form (a navigation) to the check's origin with its headers;
+// the check's own navigation, written with a non-canonical port, still gets
+// them (origins come from Chromium's parser).
+func TestRunKeepsHeadersFromForeignNavigations(t *testing.T) {
+	r := testRunner(t, true)
+	var first, submitted atomic.Value
+	first.Store("")
+	submitted.Store("none")
+	var ownURL string
+	foreign := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprintf(w, `<!doctype html><form method="post" action=%q><input name="a" value="1"></form><script>document.forms[0].submit()</script>`, ownURL+"/submit")
+	}))
+	defer foreign.Close()
+	own := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		switch r.URL.Path {
+		case "/submit":
+			submitted.Store(r.Header.Get("X-Token"))
+			fmt.Fprint(w, `<!doctype html><title>submitted</title>`)
+		default:
+			first.Store(r.Header.Get("X-Token"))
+			fmt.Fprintf(w, `<!doctype html><title>own</title><script>location.href = %q</script>`, foreign.URL+"/")
+		}
+	}))
+	defer own.Close()
+	ownURL = own.URL
+	// A leading zero in the port: Chromium canonicalizes it away.
+	s := browserSpec(strings.Replace(own.URL, "127.0.0.1:", "127.0.0.1:0", 1) + "/")
+	s.Browser.Headers = []check.Header{{Name: "X-Token", Value: "s3cret", Secret: true}}
+	s.Browser.WaitUntil = check.WaitNetworkIdle
+	res := r.Run(context.Background(), s)
+	if res.Browser == nil || res.Browser.Title != "submitted" {
+		t.Fatalf("scenario did not run: %q", res.Error)
+	}
+	if v := first.Load().(string); v != "s3cret" {
+		t.Errorf("the check's own navigation lacked the header: %q", v)
+	}
+	if v := submitted.Load().(string); v != "" {
+		t.Fatalf("a foreign page's form submission carried the secret header: %q", v)
 	}
 }

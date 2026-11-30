@@ -130,7 +130,7 @@ func browserRefusesHeader(name string) bool {
 	n := strings.ToLower(name)
 	switch n {
 	case "connection", "content-length", "host", "keep-alive", "te", "trailer",
-		"transfer-encoding", "upgrade", "cookie2", "expect", "via":
+		"transfer-encoding", "upgrade", "cookie2", "expect", "via", "set-cookie":
 		return true
 	}
 	return strings.HasPrefix(n, "proxy-") || strings.HasPrefix(n, "sec-")

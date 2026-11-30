@@ -389,7 +389,7 @@ func artifactBytes(r check.Result) int64 {
 	}
 	n := int64(len(r.Browser.Screenshot))
 	for _, e := range r.Browser.RequestLog {
-		n += int64(len(e.URL)+len(e.Error)) + 64
+		n += int64(len(e.URL)+len(e.Method)+len(e.Type)+len(e.Error)) + 64
 	}
 	return n
 }

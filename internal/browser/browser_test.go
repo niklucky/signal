@@ -607,10 +607,59 @@ func TestSameOriginKeepsTrailingDot(t *testing.T) {
 		{"https://example.com./", "https://example.com/", false},
 		{"http://example.com/", "https://example.com/", false},
 		{"https://example.com:8443/", "https://example.com/", false},
+		// Unicode case folding must not merge distinct hosts.
+		{"https://\u0130.example/", "https://i.example/", false},
+		{"https://bücher.example/", "https://xn--bcher-kva.example/", true},
 	}
 	for _, c := range cases {
 		if got := sameOrigin(c.a, c.b); got != c.want {
 			t.Errorf("sameOrigin(%q, %q) = %v", c.a, c.b, got)
 		}
+	}
+}
+
+// TestRunKeepsHeadersFromOtherOriginsPages: once the page navigates to
+// another origin, that page must not be able to fetch the check's origin
+// with the secret headers attached.
+func TestRunKeepsHeadersFromOtherOriginsPages(t *testing.T) {
+	r := testRunner(t, true)
+	var ownFetch, foreignFetch atomic.Value
+	ownFetch.Store("")
+	foreignFetch.Store("")
+	var ownURL string
+	foreign := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprintf(w, `<!doctype html><title>foreign</title><script>fetch(%q, {mode: "cors"}).then(r => r.text()).then(t => document.title = "read:" + t)</script>`, ownURL+"/api?from=foreign")
+	}))
+	defer foreign.Close()
+	own := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api":
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+			if r.URL.Query().Get("from") == "foreign" {
+				foreignFetch.Store(r.Header.Get("X-Token"))
+			} else {
+				ownFetch.Store(r.Header.Get("X-Token"))
+			}
+			fmt.Fprint(w, "ok")
+		default:
+			w.Header().Set("Content-Type", "text/html")
+			fmt.Fprintf(w, `<!doctype html><title>own</title><script>fetch("/api").then(() => location.href = %q)</script>`, foreign.URL+"/")
+		}
+	}))
+	defer own.Close()
+	ownURL = own.URL
+	s := browserSpec(own.URL + "/")
+	s.Browser.Headers = []check.Header{{Name: "X-Token", Value: "s3cret", Secret: true}}
+	s.Browser.WaitUntil = check.WaitNetworkIdle
+	res := r.Run(context.Background(), s)
+	if res.Browser == nil || res.Browser.Title != "read:ok" {
+		t.Fatalf("scenario did not run: %q", res.Error)
+	}
+	if v := ownFetch.Load().(string); v != "s3cret" {
+		t.Errorf("own page's fetch lacked the header: %q", v)
+	}
+	if v := foreignFetch.Load().(string); v != "" {
+		t.Fatalf("a page of another origin fetched with the secret header: %q", v)
 	}
 }

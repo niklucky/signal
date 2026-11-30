@@ -42,7 +42,7 @@ func (l *requestLog) begin(id network.RequestID, r *network.Request, typ network
 	}
 	l.index[id] = len(l.entries)
 	l.began[id] = now
-	l.entries = append(l.entries, check.RequestEntry{URL: clipURL(r.URL), Method: r.Method, Type: string(typ), StartMS: since})
+	l.entries = append(l.entries, check.RequestEntry{URL: clipURL(r.URL), Method: clip(r.Method, 16), Type: clip(string(typ), 32), StartMS: since})
 }
 
 func (l *requestLog) response(id network.RequestID, status int64) {

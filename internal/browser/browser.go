@@ -155,6 +155,7 @@ const maxTracked = 10_000
 type reqInfo struct {
 	url, method string
 	frame       cdp.FrameID
+	loader      cdp.LoaderID
 	doc         bool
 	// matches records which failed-request filters the full URL matched
 	// (bit i: filters[i]), computed before the URL is clipped.
@@ -202,6 +203,17 @@ type collector struct {
 	log requestLog // kept with failed runs
 	// headerErr is set when the browser refused the check's headers.
 	headerErr error
+	// origins are the origins of the frames' current documents (this
+	// session's frames), for deciding which requests get the headers.
+	origins map[cdp.FrameID]string
+}
+
+// frameOrigin returns the origin of a frame's current document.
+func (c *collector) frameOrigin(id cdp.FrameID) (string, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	o, ok := c.origins[id]
+	return o, ok
 }
 
 func (c *collector) headersRejected(err error) {
@@ -359,7 +371,7 @@ func (c *collector) handle(ev any) {
 			break
 		}
 		c.reqs[e.RequestID] = reqInfo{url: clipURL(e.Request.URL), method: clip(e.Request.Method, 16),
-			frame: e.FrameID, doc: doc, matches: c.urlMatches(e.Request.URL)}
+			frame: e.FrameID, loader: e.LoaderID, doc: doc, matches: c.urlMatches(e.Request.URL)}
 		if doc {
 			set := c.frameDocs[e.FrameID]
 			if set == nil {
@@ -407,6 +419,26 @@ func (c *collector) handle(ev any) {
 			c.addFailed(e.RequestID, check.FailedRequest{URL: r.url, Method: r.method, Type: string(e.Type), Error: e.ErrorText}, r.matches)
 		}
 		c.done(e.RequestID)
+	case *page.EventFrameNavigated:
+		if e.Frame != nil {
+			// Requests of the frame's previous documents may never report
+			// an end once it navigated: they are gone, not in flight.
+			for id, r := range c.reqs {
+				if r.frame == e.Frame.ID && r.loader != e.Frame.LoaderID && !r.doc {
+					c.done(id)
+				}
+			}
+			if c.origins == nil {
+				c.origins = map[cdp.FrameID]string{}
+			}
+			// The security origin is opaque ("null") for sandboxed frames,
+			// which then never count as the check's origin.
+			if o, ok := browserOrigin(e.Frame.SecurityOrigin); ok && len(c.origins) < maxTracked {
+				c.origins[e.Frame.ID] = o
+			} else {
+				delete(c.origins, e.Frame.ID) // about:blank, data: and the like: no origin of ours
+			}
+		}
 	case *page.EventFrameStoppedLoading:
 		// A frame's document may never report LoadingFinished to this
 		// session; the frame finishing ends it.
@@ -636,7 +668,7 @@ func (r *Runner) Run(ctx context.Context, s *check.Spec) (res check.Result) {
 		// Only the tab session enables Fetch (for the check's headers), so
 		// paused requests always belong to it.
 		if e, ok := ev.(*fetch.EventRequestPaused); ok {
-			go continueRequest(tab, e, cfg, col.headersRejected)
+			go continueRequest(tab, e, cfg, col.frameOrigin, col.headersRejected)
 			return
 		}
 		col.handle(ev)

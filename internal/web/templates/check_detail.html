@@ -17,6 +17,17 @@
   </div>
 </div>
 
+{{if .Data.Projects}}
+<form method="post" action="/checks/{{$c.ID}}/project" class="check-project">
+  <label for="check-project">Project</label>
+  <select id="check-project" name="project_id">
+    <option value="0">Ungrouped</option>
+    {{range .Data.Projects}}<option value="{{.ID}}"{{if eq .ID $.Data.ProjectID}} selected{{end}}>{{.Name}}</option>{{end}}
+  </select>
+  <button type="submit" class="outline secondary small-btn">Save project</button>
+</form>
+{{end}}
+
 {{if .Data.NoBrowserAgents}}
 <p class="notice">No agent can run browser checks yet. Start an agent with Chromium installed and <code>SIGNAL_BROWSER=auto</code>.</p>
 {{end}}

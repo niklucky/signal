@@ -1,0 +1,17 @@
+{{define "content"}}
+{{$p := .Data}}
+<div class="page-head">
+  <h2>{{.Title}}</h2>
+  <a href="/{{if $p.ID}}#project-{{$p.ID}}{{end}}" class="secondary">Cancel</a>
+</div>
+{{if $p.Error}}<p class="error-box" role="alert">{{$p.Error}}</p>{{end}}
+<form method="post" action="/projects{{if $p.ID}}/{{$p.ID}}{{end}}">
+  <label>Name <input name="name" value="{{$p.Name}}" required maxlength="100"></label>
+  <button type="submit">{{if $p.ID}}Save project{{else}}Create project{{end}}</button>
+</form>
+{{if $p.ID}}
+<form method="post" action="/projects/{{$p.ID}}/delete" data-confirm="Remove this project and move its checks to Ungrouped?">
+  <button type="submit" class="outline danger">Remove project</button>
+</form>
+{{end}}
+{{end}}

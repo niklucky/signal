@@ -26,35 +26,61 @@ func pathID(r *http.Request) (int64, bool) {
 
 // --- dashboard --------------------------------------------------------------
 
+type projectChecks struct {
+	store.Project
+	Checks []store.CheckSummary
+}
+
 type dashboardData struct {
-	Checks    []store.CheckSummary
+	Projects  []projectChecks
+	Ungrouped []store.CheckSummary
 	HasAgents bool
 }
 
-func (s *Server) dashboardData(r *http.Request) (dashboardData, error) {
-	sess := sessionFrom(r.Context())
-	checks, err := s.store.ListCheckSummaries(r.Context(), sess.Org.ID)
+func (s *Server) dashboardData(ctx context.Context, orgID int64) (dashboardData, error) {
+	checks, err := s.store.ListCheckSummaries(ctx, orgID)
 	if err != nil {
 		return dashboardData{}, err
 	}
-	agents, err := s.store.ListAgents(r.Context(), sess.Org.ID)
+	projects, err := s.store.ListProjects(ctx, orgID)
 	if err != nil {
 		return dashboardData{}, err
 	}
-	return dashboardData{Checks: checks, HasAgents: len(agents) > 0}, nil
+	var d dashboardData
+	positions := make(map[int64]int, len(projects))
+	for _, p := range projects {
+		positions[p.ID] = len(d.Projects)
+		d.Projects = append(d.Projects, projectChecks{Project: p})
+	}
+	for _, c := range checks {
+		if i, ok := positions[c.ProjectID]; ok {
+			d.Projects[i].Checks = append(d.Projects[i].Checks, c)
+		} else {
+			d.Ungrouped = append(d.Ungrouped, c)
+		}
+	}
+	return d, nil
 }
 
 func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
-	d, err := s.dashboardData(r)
+	ctx := r.Context()
+	orgID := sessionFrom(ctx).Org.ID
+	d, err := s.dashboardData(ctx, orgID)
 	if err != nil {
 		s.serverError(w, r, err)
 		return
 	}
+	agents, err := s.store.ListAgents(ctx, orgID)
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	d.HasAgents = len(agents) > 0
 	s.render(w, r, http.StatusOK, "dashboard", "Checks", "checks", d)
 }
 
 func (s *Server) handleDashboardRows(w http.ResponseWriter, r *http.Request) {
-	d, err := s.dashboardData(r)
+	d, err := s.dashboardData(r.Context(), sessionFrom(r.Context()).Org.ID)
 	if err != nil {
 		s.serverError(w, r, err)
 		return
@@ -75,6 +101,7 @@ type headerRow struct {
 
 type checkForm struct {
 	ID              int64
+	ProjectID       int64
 	Type            string
 	Name            string
 	Method          string
@@ -118,6 +145,7 @@ type regionOption struct {
 
 type formPage struct {
 	Form           checkForm
+	Projects       []store.Project
 	RegionOptions  []regionOption
 	Methods        []string
 	WaitConditions []string
@@ -156,6 +184,13 @@ func browserCapable(agents []store.Agent) bool {
 }
 
 func (s *Server) renderForm(w http.ResponseWriter, r *http.Request, status int, f checkForm) {
+	// Don't echo newly typed secrets when redisplaying a form after an error.
+	for i := range f.Headers {
+		if f.Headers[i].Secret && !f.Headers[i].HasStored && f.Headers[i].Value != "" {
+			f.Headers[i].Value = ""
+			f.Errors = append(f.Errors, "re-enter the value of secret header "+f.Headers[i].Name)
+		}
+	}
 	title := "New check"
 	if f.ID != 0 {
 		title = "Edit " + f.Name
@@ -177,6 +212,13 @@ func (s *Server) renderForm(w http.ResponseWriter, r *http.Request, status int, 
 		Methods: check.Methods(), WaitConditions: check.WaitConditions(), SourceOpsJSON: sourceOpsJSON[f.Type],
 		MinInterval: check.MinIntervalSeconds, MinTimeout: check.MinTimeoutMS, MaxTimeout: check.MaxTimeoutMS,
 		EmptyAssertion: check.Assertion{Source: check.SourceJSON, Op: check.OpExists},
+	}
+	if f.ID == 0 {
+		page.Projects, err = s.store.ListProjects(r.Context(), orgID)
+		if err != nil {
+			s.serverError(w, r, err)
+			return
+		}
 	}
 	if f.Type == check.TypeBrowser {
 		page.MinInterval = check.MinBrowserIntervalSeconds
@@ -252,6 +294,11 @@ func (s *Server) parseCheckForm(r *http.Request, existing *store.Check) (checkFo
 	}
 	var problems []string
 	var err error
+	if raw := pf.Get("project_id"); existing == nil && raw != "" {
+		if f.ProjectID, err = strconv.ParseInt(raw, 10, 64); err != nil || f.ProjectID < 0 {
+			problems = append(problems, "choose a valid project")
+		}
+	}
 	if f.IntervalSeconds, err = strconv.Atoi(pf.Get("interval_seconds")); err != nil {
 		problems = append(problems, "interval must be a number")
 	}
@@ -421,15 +468,6 @@ func (s *Server) parseCheckForm(r *http.Request, existing *store.Check) (checkFo
 		}
 		problems = append(problems, ve.Problems...)
 	}
-	if len(problems) > 0 {
-		// Don't echo newly typed secrets back into the HTML.
-		for i := range f.Headers {
-			if f.Headers[i].Secret && !f.Headers[i].HasStored && f.Headers[i].Value != "" {
-				f.Headers[i].Value = ""
-				problems = append(problems, "re-enter the value of secret header "+f.Headers[i].Name)
-			}
-		}
-	}
 	f.Errors = problems
 	return f, c, nil
 }
@@ -495,7 +533,12 @@ func (s *Server) handleCreateCheck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c.OrgID = sess.Org.ID
-	created, err := s.store.CreateCheckWithRule(r.Context(), c, f.alertRule(0))
+	created, err := s.store.CreateCheckWithRuleInProject(r.Context(), c, f.alertRule(0), f.ProjectID)
+	if errors.Is(err, store.ErrNotFound) {
+		f.Errors = append(f.Errors, "This project is unavailable. Choose another project or leave the check ungrouped.")
+		s.renderForm(w, r, http.StatusUnprocessableEntity, f)
+		return
+	}
 	if err != nil {
 		s.serverError(w, r, err)
 		return
@@ -616,6 +659,8 @@ func parseRange(r *http.Request) (string, time.Duration) {
 
 type detailData struct {
 	Check         store.Check
+	Projects      []store.Project
+	ProjectID     int64
 	Status        string
 	Range         string
 	Ranges        []string
@@ -675,6 +720,14 @@ func (s *Server) handleCheckDetail(w http.ResponseWriter, r *http.Request) {
 	}
 	d := detailData{Check: c, Range: rangeKey, Ranges: rangeOrder, Group: parseGroup(r), Rollups: rollups,
 		Regions: regionRows(regionStats), Stats: stats, Results: results}
+	if d.ProjectID, err = s.store.CheckProjectID(ctx, orgID, id); err != nil {
+		s.storeErr(w, r, err)
+		return
+	}
+	if d.Projects, err = s.store.ListProjects(ctx, orgID); err != nil {
+		s.serverError(w, r, err)
+		return
+	}
 	for _, res := range results {
 		if res.TLSExpiresAt != nil {
 			d.TLSExpiresAt = res.TLSExpiresAt

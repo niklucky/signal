@@ -146,8 +146,14 @@ func TestAgentRunsBrowserChecks(t *testing.T) {
 	if _, err := st.CreateAgent(ctx, &org.ID, "b-1", "", secret.HashToken(token)); err != nil {
 		t.Fatal(err)
 	}
-	a, err := New(Config{ServerURL: api.URL, Token: token, AllowPrivate: true, Version: "test", Hostname: "h",
-		Browser: browser.New(browser.Options{ExecPath: path, AllowPrivate: true, NoSandbox: os.Getenv("SIGNAL_TEST_BROWSER_NO_SANDBOX") == "1"})})
+	br := browser.New(browser.Options{ExecPath: path, AllowPrivate: true, NoSandbox: os.Getenv("SIGNAL_TEST_BROWSER_NO_SANDBOX") == "1"})
+	// Like cmd/agent: the self-test at startup also absorbs Chromium's cold
+	// first launch (font and profile caches), which on a fresh CI runner can
+	// take longer than a run's launch timeout.
+	if err := br.SelfTest(ctx); err != nil {
+		t.Fatalf("browser self-test: %v", err)
+	}
+	a, err := New(Config{ServerURL: api.URL, Token: token, AllowPrivate: true, Version: "test", Hostname: "h", Browser: br})
 	if err != nil {
 		t.Fatal(err)
 	}

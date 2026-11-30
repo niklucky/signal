@@ -612,7 +612,14 @@ const stateScript = `async (selectors, maxText) => {
       setTimeout(() => { seen.push(...po.takeRecords()); po.disconnect(); resolve(seen); }, 50);
     } catch (e) { resolve(null); }
   });
-  const [lcp, shifts] = await Promise.all([buffered('largest-contentful-paint'), buffered('layout-shift')]);
+  // Paint entries arrive asynchronously (after the frame is presented), so
+  // FCP is also read through an observer: under load it can land after the
+  // synchronous read above.
+  const [paints, lcp, shifts] = await Promise.all([buffered('paint'), buffered('largest-contentful-paint'), buffered('layout-shift')]);
+  if (out.FCP === null && paints) {
+    const f = paints.find((p) => p.name === 'first-contentful-paint');
+    if (f) out.FCP = f.startTime;
+  }
   if (lcp && lcp.length) { const l = lcp[lcp.length - 1]; out.LCP = l.renderTime || l.loadTime || l.startTime; }
   if (shifts) {
     // CLS: the largest session window (gaps under 1 s, at most 5 s long).

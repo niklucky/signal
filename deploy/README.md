@@ -23,7 +23,7 @@ Back up `SIGNAL_SECRET_KEY` somewhere safe. Without it, stored secret headers ca
 
 ## GitHub Actions deploys
 
-`.github/workflows/deploy.yml` deploys every merge to `main`: once the Images workflow has published `sha-<commit>` images, it SSHes into the host with a deploy-only key. The key's forced command is `deploy.sh`, so it can only deploy an image tag. The script:
+`.github/workflows/deploy.yml` deploys every merge to `main`: once CI has passed and the Images workflow has published `sha-<commit>` images (whichever finishes last triggers it; re-running a failed CI run deploys once it passes), it SSHes into the host with a deploy-only key. The key's forced command is `deploy.sh`, so it can only deploy an image tag. The script:
 
 - pulls the Signal images (`server`, `agent`) for the tag; a missing image changes nothing;
 - records the tag as `SIGNAL_TAG` in `.env` and runs `docker compose up -d`;

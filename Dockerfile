@@ -20,7 +20,7 @@ ENTRYPOINT ["/usr/local/bin/signal-agent"]
 # Agent with Chromium for browser checks. Runs as a regular user so
 # Chromium keeps its sandbox (see README: the container needs user
 # namespaces, e.g. Docker's default seccomp profile on a recent kernel).
-FROM debian:12-slim AS agent-browser
+FROM debian:13-slim AS agent-browser
 RUN apt-get update \
  && apt-get install -y --no-install-recommends chromium ca-certificates fonts-liberation fonts-noto-color-emoji tini \
  && rm -rf /var/lib/apt/lists/* \
